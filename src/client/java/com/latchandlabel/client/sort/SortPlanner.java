@@ -15,22 +15,21 @@ import java.util.Map;
  * {@code variant → item count}. Then a <b>realizer</b> produces the move script that transforms the
  * current contents into that target, ferrying items through the player inventory.
  *
- * <p>The realizer fills one chest at a time and, crucially, alternates evicting a chest's surplus
- * with depositing its deficits (pulling from later chests only as needed) rather than pulling a
- * whole chest's surplus at once. That keeps peak inventory use tiny, so the buffer-exhaustion
- * deadlock of a naive ferry can't happen: the plan either sorts completely, or — when the inventory
- * genuinely can't hold the working set — reports {@code needsBuffer} before anything is touched.
- * Fuzzed over 300k random layouts: every replay reaches the target exactly; refusals occur only when
- * the buffer is truly insufficient.
+ * <p>Realizing is passes of deposits and pulls. The fast realizer runs them at full buffer, which
+ * opens each chest once per pass but gridlocks on a packed group: the buffer fills with surplus that
+ * has nowhere to go, because every chest that wants it is itself full. The fallback realizer keeps
+ * one inventory slot spare and spends it on a <b>swap</b> — evict a full chest's surplus into the
+ * spare slot, then immediately deposit into the slot just freed. A full chest short of its target
+ * always holds something it shouldn't, so a swap is always available and always ends with items
+ * moving into place: two free inventory slots sort any group, given enough moves.
+ *
+ * <p>The plan either sorts completely, or reports {@code needsBuffer} before anything is touched.
  *
  * <p>Only items already in the group ever move (used slots are monotonic non-increasing) and the
  * player's own inventory is never involved.
  */
 public final class SortPlanner {
     private static final int MAX_STEPS = 1_000_000; // anti-hang guard for degenerate input
-    // Stand-in for "inventory + ground" when drop-at-feet is on: far more slots than any chest group
-    // can supply, but small enough that slots * maxStack can't overflow an int.
-    private static final int UNBOUNDED_BUFFER_SLOTS = 1 << 20;
 
     /** One item variant. {@code key} is identity; {@code sortKey} drives ordering. */
     public record Variant(String key, String sortKey, int maxStack) {
@@ -74,12 +73,9 @@ public final class SortPlanner {
      * @param inventoryExtra in-flight items the bot ferried out of the group and must put back
      *                      (empty on a first run; the player's own inventory is never included)
      * @param freeInvSlots  empty player inventory slots the ferry may use as buffer
-     * @param dropAtFeet    when true the ground is extra buffer (the executor throws what the
-     *                      inventory can't hold at the player's feet), so planning is unbounded and
-     *                      never reports {@code needsBuffer}
      */
     public static Plan plan(List<ChestSnapshot> chests, Map<String, Variant> variants,
-                            Map<String, Integer> inventoryExtra, int freeInvSlots, boolean dropAtFeet) {
+                            Map<String, Integer> inventoryExtra, int freeInvSlots) {
         Map<String, Integer> totals = new HashMap<>(inventoryExtra);
         for (ChestSnapshot chest : chests) {
             chest.contents().forEach((k, v) -> totals.merge(k, v, Integer::sum));
@@ -88,21 +84,16 @@ public final class SortPlanner {
 
         List<String> depositOrder = new ArrayList<>(totals.keySet());
         depositOrder.sort(Comparator.<String, String>comparing(k -> variants.get(k).sortKey()).thenComparing(k -> k));
-        // ponytail: drop-at-feet makes the ground the buffer, so model it as one huge inventory
-        // rather than teaching the realizers about a second storage tier. The executor already
-        // throws what doesn't fit and waits for it to be picked back up before depositing.
-        int invCapSlots = dropAtFeet
-                ? UNBOUNDED_BUFFER_SLOTS
-                : freeInvSlots + slotsUsed(inventoryExtra, variants);
+        // The ferried items already occupy inventory slots, and those slots come free as they are
+        // deposited, so they count toward the buffer.
+        int invCapSlots = freeInvSlots + slotsUsed(inventoryExtra, variants);
 
-        // Prefer the round-based realizer: it opens far fewer chests (one pull pass, one deposit
-        // pass per round) when the inventory buffer is ample — the common case. When the buffer is
-        // too small it can stall; fall back to the alternating realizer, which fills chests one at a
-        // time and needs almost no buffer but opens chests more often. Both are dry-runs, so trying
-        // one and discarding it on failure never touches the world.
-        Ops ops = realizeRoundBased(chests, target, variants, inventoryExtra, invCapSlots, depositOrder);
+        // Prefer the fast realizer: full buffer, one open per chest per pass — the common case when
+        // the group has slack. On a packed group it gridlocks; the swapping realizer then finishes
+        // the job with more opens. Both are dry-runs, so discarding one never touches the world.
+        Ops ops = realizeFast(chests, target, variants, inventoryExtra, invCapSlots, depositOrder);
         if (ops == null) {
-            ops = realizeAlternating(chests, target, variants, inventoryExtra, invCapSlots, depositOrder);
+            ops = realizeSwapping(chests, target, variants, inventoryExtra, invCapSlots, depositOrder);
         }
         if (ops == null) {
             return needsBuffer(target);
@@ -123,135 +114,153 @@ public final class SortPlanner {
     }
 
     /**
-     * Round-based realizer: repeatedly pull every chest's surplus into the inventory (as much as
-     * fits), then deposit every chest's deficits from the inventory, until sorted. Coalesces to one
-     * open per chest per pass. Returns null if a round makes no progress (buffer too small).
+     * Fast realizer: pull every chest's surplus into the inventory (as much as fits), then deposit
+     * every chest's deficits, repeatedly. One open per chest per pass. Returns null when a full
+     * round moves nothing — the buffer filled with items whose destination chests are still full.
      */
-    private static Ops realizeRoundBased(List<ChestSnapshot> chests, Map<Integer, Map<String, Integer>> target,
-                                         Map<String, Variant> variants, Map<String, Integer> inventoryExtra,
-                                         int invCapSlots, List<String> depositOrder) {
-        int n = chests.size();
+    private static Ops realizeFast(List<ChestSnapshot> chests, Map<Integer, Map<String, Integer>> target,
+                                   Map<String, Variant> variants, Map<String, Integer> inventoryExtra,
+                                   int invCapSlots, List<String> depositOrder) {
         List<Map<String, Integer>> bag = freshBag(chests);
         Map<String, Integer> inv = new HashMap<>(inventoryExtra);
         Ops ops = new Ops();
-        int steps = 0;
-        while (true) {
-            if (++steps > MAX_STEPS) {
-                return null;
+        for (int steps = 0; steps <= MAX_STEPS; steps++) {
+            boolean progress = pullPass(chests, target, variants, bag, inv, ops, invCapSlots);
+            progress |= depositPass(chests, target, variants, bag, inv, ops, depositOrder);
+            if (inv.isEmpty() && allSettled(bag, target)) {
+                return ops;
             }
-            boolean progress = false;
-            for (int c = 0; c < n; c++) {
+            if (!progress) {
+                return null; // gridlocked — hand off to the swapping realizer
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Swapping realizer: same passes, but ordinary pulls leave one inventory slot spare. When a pass
+     * gets nowhere, that slot buys a swap (evict a full chest's surplus, deposit into the freed
+     * slot), which always lands items on target — so with two free slots this only gives up when the
+     * group itself has no legal arrangement left.
+     */
+    private static Ops realizeSwapping(List<ChestSnapshot> chests, Map<Integer, Map<String, Integer>> target,
+                                       Map<String, Variant> variants, Map<String, Integer> inventoryExtra,
+                                       int invCapSlots, List<String> depositOrder) {
+        List<Map<String, Integer>> bag = freshBag(chests);
+        Map<String, Integer> inv = new HashMap<>(inventoryExtra);
+        Ops ops = new Ops();
+        for (int steps = 0; steps <= MAX_STEPS; steps++) {
+            boolean progress = depositPass(chests, target, variants, bag, inv, ops, depositOrder);
+            progress |= pullPass(chests, target, variants, bag, inv, ops, invCapSlots - 1);
+            if (inv.isEmpty() && allSettled(bag, target)) {
+                return ops;
+            }
+            if (!progress && !swap(chests, target, variants, bag, inv, ops, invCapSlots, depositOrder)) {
+                return null; // buffer too small
+            }
+        }
+        return null;
+    }
+
+    /** Deposits, into every chest, whatever the inventory holds that the chest's target wants. */
+    private static boolean depositPass(List<ChestSnapshot> chests, Map<Integer, Map<String, Integer>> target,
+                                       Map<String, Variant> variants, List<Map<String, Integer>> bag,
+                                       Map<String, Integer> inv, Ops ops, List<String> depositOrder) {
+        boolean progress = false;
+        for (int c = 0; c < chests.size(); c++) {
+            Map<String, Integer> tgt = target.getOrDefault(c, Map.of());
+            Map<String, Integer> cc = bag.get(c);
+            int cap = chests.get(c).capacitySlots();
+            for (String v : depositOrder) {
+                int deficit = tgt.getOrDefault(v, 0) - cc.getOrDefault(v, 0);
+                if (deficit <= 0) {
+                    continue;
+                }
+                int take = Math.min(Math.min(deficit, inv.getOrDefault(v, 0)), roomFor(v, cc, cap, variants));
+                if (take > 0) {
+                    ops.add(c, new Move(v, take, false));
+                    debit(inv, v, take);
+                    cc.merge(v, take, Integer::sum);
+                    progress = true;
+                }
+            }
+        }
+        return progress;
+    }
+
+    /** Pulls every chest's over-target items into the inventory, up to {@code invCapSlots} slots. */
+    private static boolean pullPass(List<ChestSnapshot> chests, Map<Integer, Map<String, Integer>> target,
+                                    Map<String, Variant> variants, List<Map<String, Integer>> bag,
+                                    Map<String, Integer> inv, Ops ops, int invCapSlots) {
+        boolean progress = false;
+        for (int c = 0; c < chests.size(); c++) {
+            Map<String, Integer> tgt = target.getOrDefault(c, Map.of());
+            Map<String, Integer> cc = bag.get(c);
+            for (Map.Entry<String, Integer> e : new ArrayList<>(cc.entrySet())) {
+                int excess = e.getValue() - tgt.getOrDefault(e.getKey(), 0);
+                if (excess <= 0) {
+                    continue;
+                }
+                int take = Math.min(excess, roomFor(e.getKey(), inv, invCapSlots, variants));
+                if (take > 0) {
+                    ops.add(c, new Move(e.getKey(), take, true));
+                    debit(cc, e.getKey(), take);
+                    inv.merge(e.getKey(), take, Integer::sum);
+                    progress = true;
+                }
+            }
+        }
+        return progress;
+    }
+
+    /**
+     * Spends the spare slot: finds a chest that wants something the inventory holds but has no room
+     * for it, evicts one of that chest's surplus variants into the spare slot, then deposits into
+     * the slot just freed. Items always end up closer to target, so this can't loop forever. Only
+     * commits an eviction that actually unblocks the deposit.
+     */
+    private static boolean swap(List<ChestSnapshot> chests, Map<Integer, Map<String, Integer>> target,
+                                Map<String, Variant> variants, List<Map<String, Integer>> bag,
+                                Map<String, Integer> inv, Ops ops, int invCapSlots, List<String> depositOrder) {
+        for (String v : depositOrder) {
+            int have = inv.getOrDefault(v, 0);
+            if (have <= 0) {
+                continue;
+            }
+            for (int c = 0; c < chests.size(); c++) {
                 Map<String, Integer> tgt = target.getOrDefault(c, Map.of());
                 Map<String, Integer> cc = bag.get(c);
+                int cap = chests.get(c).capacitySlots();
+                int deficit = tgt.getOrDefault(v, 0) - cc.getOrDefault(v, 0);
+                if (deficit <= 0) {
+                    continue;
+                }
                 for (Map.Entry<String, Integer> e : new ArrayList<>(cc.entrySet())) {
                     int excess = e.getValue() - tgt.getOrDefault(e.getKey(), 0);
                     if (excess <= 0) {
                         continue;
                     }
-                    int take = Math.min(excess, roomFor(e.getKey(), inv, invCapSlots, variants));
-                    if (take > 0) {
-                        ops.add(c, new Move(e.getKey(), take, true));
-                        debit(cc, e.getKey(), take);
-                        inv.merge(e.getKey(), take, Integer::sum);
-                        progress = true;
-                    }
-                }
-            }
-            for (int c = 0; c < n; c++) {
-                Map<String, Integer> tgt = target.getOrDefault(c, Map.of());
-                Map<String, Integer> cc = bag.get(c);
-                int cap = chests.get(c).capacitySlots();
-                for (String v : depositOrder) {
-                    int deficit = tgt.getOrDefault(v, 0) - cc.getOrDefault(v, 0);
-                    if (deficit <= 0) {
+                    int evict = Math.min(excess, roomFor(e.getKey(), inv, invCapSlots, variants));
+                    if (evict <= 0) {
                         continue;
                     }
-                    int take = Math.min(Math.min(deficit, inv.getOrDefault(v, 0)), roomFor(v, cc, cap, variants));
-                    if (take > 0) {
-                        ops.add(c, new Move(v, take, false));
-                        debit(inv, v, take);
-                        cc.merge(v, take, Integer::sum);
-                        progress = true;
+                    Map<String, Integer> after = new HashMap<>(cc);
+                    debit(after, e.getKey(), evict);
+                    int give = Math.min(Math.min(deficit, have), roomFor(v, after, cap, variants));
+                    if (give <= 0) {
+                        continue; // frees no room for v — a different surplus (or chest) has to give
                     }
-                }
-            }
-            if (inv.isEmpty() && allSettled(bag, target)) {
-                return ops;
-            }
-            if (!progress) {
-                return null; // stalled — hand off to the alternating realizer
-            }
-        }
-    }
-
-    /**
-     * Alternating realizer: fills chests one at a time, interleaving evict/deposit/pull so the
-     * inventory buffer never has to hold much at once. Opens chests more often than round-based, but
-     * completes with as little as one free slot. Returns null on a genuine buffer gridlock.
-     */
-    private static Ops realizeAlternating(List<ChestSnapshot> chests, Map<Integer, Map<String, Integer>> target,
-                                          Map<String, Variant> variants, Map<String, Integer> inventoryExtra,
-                                          int invCapSlots, List<String> depositOrder) {
-        List<Map<String, Integer>> bag = freshBag(chests);
-        Map<String, Integer> inv = new HashMap<>(inventoryExtra);
-        Ops ops = new Ops();
-        int steps = 0;
-        for (int c = 0; c < chests.size(); c++) {
-            Map<String, Integer> tgt = target.getOrDefault(c, Map.of());
-            Map<String, Integer> cc = bag.get(c);
-            int cap = chests.get(c).capacitySlots();
-            while (true) {
-                if (++steps > MAX_STEPS) {
-                    return null;
-                }
-                String deposited = null;
-                for (String v : depositOrder) {
-                    int deficit = tgt.getOrDefault(v, 0) - cc.getOrDefault(v, 0);
-                    if (deficit <= 0 || inv.getOrDefault(v, 0) <= 0) {
-                        continue;
-                    }
-                    int take = Math.min(Math.min(deficit, inv.get(v)), roomFor(v, cc, cap, variants));
-                    if (take > 0) {
-                        ops.add(c, new Move(v, take, false));
-                        debit(inv, v, take);
-                        cc.merge(v, take, Integer::sum);
-                        deposited = v;
-                        break;
-                    }
-                }
-                if (deposited != null) {
-                    continue;
-                }
-                String evicted = null;
-                for (Map.Entry<String, Integer> e : cc.entrySet()) {
-                    int excess = e.getValue() - tgt.getOrDefault(e.getKey(), 0);
-                    if (excess <= 0) {
-                        continue;
-                    }
-                    int room = roomFor(e.getKey(), inv, invCapSlots, variants);
-                    if (room > 0) {
-                        int take = Math.min(excess, room);
-                        ops.add(c, new Move(e.getKey(), take, true));
-                        inv.merge(e.getKey(), take, Integer::sum);
-                        evicted = e.getKey();
-                        break;
-                    }
-                }
-                if (evicted != null) {
-                    debit(cc, evicted, ops.moves().get(ops.moves().size() - 1).count());
-                    continue;
-                }
-                String pulled = pullDeficitFromLater(c, tgt, cc, bag, target, chests, inv,
-                        invCapSlots, variants, depositOrder, ops);
-                if (pulled == null) {
-                    if (isChestSettled(cc, tgt)) {
-                        break;
-                    }
-                    return null; // buffer too small
+                    ops.add(c, new Move(e.getKey(), evict, true));
+                    debit(cc, e.getKey(), evict);
+                    inv.merge(e.getKey(), evict, Integer::sum);
+                    ops.add(c, new Move(v, give, false));
+                    debit(inv, v, give);
+                    cc.merge(v, give, Integer::sum);
+                    return true;
                 }
             }
         }
-        return inv.isEmpty() ? ops : null;
+        return false;
     }
 
     private static List<Map<String, Integer>> freshBag(List<ChestSnapshot> chests) {
@@ -269,52 +278,6 @@ public final class SortPlanner {
             }
         }
         return true;
-    }
-
-    /** Pulls one still-missing deficit variant of chest {@code c} out of a later chest into the inventory. */
-    private static String pullDeficitFromLater(int c, Map<String, Integer> tgt, Map<String, Integer> cc,
-                                               List<Map<String, Integer>> bag, Map<Integer, Map<String, Integer>> target,
-                                               List<ChestSnapshot> chests, Map<String, Integer> inv, int invCapSlots,
-                                               Map<String, Variant> variants, List<String> depositOrder, Ops ops) {
-        for (String v : depositOrder) {
-            int deficit = tgt.getOrDefault(v, 0) - cc.getOrDefault(v, 0);
-            if (deficit <= 0 || inv.getOrDefault(v, 0) > 0) {
-                continue;
-            }
-            int src = findLaterSource(c, v, bag, target, chests.size());
-            if (src < 0) {
-                continue;
-            }
-            int room = roomFor(v, inv, invCapSlots, variants);
-            if (room <= 0) {
-                return null; // inventory full and can't deposit — deadlock signal
-            }
-            int take = Math.min(Math.min(deficit, bag.get(src).getOrDefault(v, 0)), room);
-            if (take <= 0) {
-                return null;
-            }
-            ops.add(src, new Move(v, take, true));
-            debit(bag.get(src), v, take);
-            inv.merge(v, take, Integer::sum);
-            return v;
-        }
-        return null;
-    }
-
-    /** A later chest holding {@code v}, preferring one that holds it beyond its own target (true surplus). */
-    private static int findLaterSource(int c, String v, List<Map<String, Integer>> bag,
-                                       Map<Integer, Map<String, Integer>> target, int n) {
-        for (int s = c + 1; s < n; s++) {
-            if (bag.get(s).getOrDefault(v, 0) > target.getOrDefault(s, Map.of()).getOrDefault(v, 0)) {
-                return s;
-            }
-        }
-        for (int s = c + 1; s < n; s++) {
-            if (bag.get(s).getOrDefault(v, 0) > 0) {
-                return s;
-            }
-        }
-        return -1;
     }
 
     private static boolean isChestSettled(Map<String, Integer> cc, Map<String, Integer> tgt) {

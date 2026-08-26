@@ -87,8 +87,9 @@ Results are sorted by match type (EXACT > VARIANT > POSSIBLE), then by distance.
 ## Book Export/Import
 - Export all tags, categories, and item mappings to a writable book in your hand.
 - Import from a written book to restore data.
+- Alt-open a Latch & Label Book & Quill to import, overwrite, or erase it.
 - Useful for backup and migration between servers or worlds.
-- Compact JSON serialization (max 100 pages, 1024 chars per page).
+- Gzip-compressed JSON serialization (max 100 pages, 1024 chars per page; legacy books remain importable).
 
 ## Config (Mod Menu)
 

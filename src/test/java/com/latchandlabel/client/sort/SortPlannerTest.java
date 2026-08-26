@@ -31,7 +31,7 @@ final class SortPlannerTest {
         List<ChestSnapshot> chests = List.of(
                 new ChestSnapshot(27, Map.of("b", 64)),
                 new ChestSnapshot(27, Map.of("a", 64)));
-        Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of(), 27, false);
+        Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of(), 27);
         assertTrue(plan.complete());
         assertReplaySortsToTarget(chests, plan, 27);
     }
@@ -42,7 +42,7 @@ final class SortPlannerTest {
                 List.of(
                         new ChestSnapshot(27, Map.of("a", 30 * 64)),
                         new ChestSnapshot(27, Map.of("b", 64, "c", 64))),
-                VARIANTS, Map.of(), 27, false);
+                VARIANTS, Map.of(), 27);
         assertEquals(Set.of("a"), plan.targetByChest().get(0).keySet());
         assertTrue(plan.targetByChest().get(1).keySet().containsAll(Set.of("a", "b", "c")));
     }
@@ -52,7 +52,7 @@ final class SortPlannerTest {
         List<ChestSnapshot> chests = List.of(
                 new ChestSnapshot(2, Map.of("a", 128)),
                 new ChestSnapshot(27, Map.of("pearl", 64)));
-        Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of(), 27, false);
+        Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of(), 27);
         assertTrue(plan.complete());
         assertEquals(Set.of("a"), plan.targetByChest().get(0).keySet());
         assertEquals(Set.of("pearl"), plan.targetByChest().get(1).keySet());
@@ -62,24 +62,27 @@ final class SortPlannerTest {
     @Test
     void zeroBufferGridlockRefusesUpFront() {
         List<ChestSnapshot> full = List.of(fullChest(), fullChest(), fullChest());
-        Plan plan = SortPlanner.plan(full, VARIANTS, Map.of(), 0, false);
+        Plan plan = SortPlanner.plan(full, VARIANTS, Map.of(), 0);
         assertFalse(plan.complete());
         assertTrue(plan.needsBuffer());
         assertTrue(plan.visits().isEmpty());
     }
 
+    /** The swap path: a group packed with no slack sorts on two free slots, only slowly. */
     @Test
-    void dropAtFeetSortsTheSameGridlockWithNoBuffer() {
-        List<ChestSnapshot> full = List.of(fullChest(), fullChest(), fullChest());
-        Plan plan = SortPlanner.plan(full, VARIANTS, Map.of(), 0, true);
-        assertFalse(plan.needsBuffer());
+    void twoFreeSlotsSortAPackedGroup() {
+        List<ChestSnapshot> packed = List.of(
+                new ChestSnapshot(2, Map.of("b", 64, "c", 64)),
+                new ChestSnapshot(2, Map.of("a", 128)));
+        Plan plan = SortPlanner.plan(packed, VARIANTS, Map.of(), 2);
         assertTrue(plan.complete());
+        assertReplaySortsToTarget(packed, plan, 2);
     }
 
     @Test
     void oneFreeSlotBreaksAFullChestRotation() {
         List<ChestSnapshot> full = List.of(fullChest(), fullChest(), fullChest());
-        Plan plan = SortPlanner.plan(full, VARIANTS, Map.of(), 27, false);
+        Plan plan = SortPlanner.plan(full, VARIANTS, Map.of(), 27);
         assertTrue(plan.complete());
         assertReplaySortsToTarget(full, plan, 27);
     }
@@ -87,7 +90,7 @@ final class SortPlannerTest {
     @Test
     void ferriedItemsAreDepositedBackIn() {
         List<ChestSnapshot> chests = List.of(new ChestSnapshot(27, Map.of("a", 64)));
-        Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of("a", 32), 27, false);
+        Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of("a", 32), 27);
         assertTrue(plan.complete());
         // The 32 in-flight "a" must be deposited back into the (only) chest.
         int deposited = plan.visits().stream()
@@ -98,9 +101,9 @@ final class SortPlannerTest {
     }
 
     /**
-     * The core guarantee: over thousands of random layouts, whenever the planner returns a plan
-     * (doesn't report needsBuffer), replaying its move script through an independent bag model
-     * drains the inventory and lands every chest exactly on its target.
+     * The core guarantee: over thousands of random layouts (half of them packed to capacity), two
+     * free slots are always enough — the planner never refuses — and replaying its move script
+     * through an independent bag model drains the inventory and lands every chest on its target.
      */
     @Test
     void fuzzEveryReturnedPlanSortsExactly() {
@@ -114,7 +117,7 @@ final class SortPlannerTest {
             for (int c = 0; c < n; c++) {
                 cap[c] = 2 + r.nextInt(10);
                 Map<String, Integer> m = new HashMap<>();
-                int fill = r.nextInt(cap[c] + 1);
+                int fill = r.nextBoolean() ? cap[c] : r.nextInt(cap[c] + 1); // half the layouts packed full
                 for (int s = 0; s < fill; s++) {
                     String v = keys[r.nextInt(keys.length)];
                     m.merge(v, 1 + r.nextInt(VARIANTS.get(v).maxStack()), Integer::sum);
@@ -126,11 +129,9 @@ final class SortPlannerTest {
                 chests.add(new ChestSnapshot(cap[c], new HashMap<>(m)));
                 start.add(m);
             }
-            int freeInv = 1 + r.nextInt(24);
-            Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of(), freeInv, false);
-            if (plan.needsBuffer()) {
-                continue; // legitimately refused; big-buffer coverage is exercised elsewhere
-            }
+            int freeInv = 2 + r.nextInt(23);
+            Plan plan = SortPlanner.plan(chests, VARIANTS, Map.of(), freeInv);
+            assertFalse(plan.needsBuffer(), "refused a two-slot-feasible layout, trial " + t);
             replayAndAssert(start, cap, plan, freeInv, t);
         }
     }

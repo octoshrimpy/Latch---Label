@@ -65,10 +65,9 @@ public final class ChestGroupSortService {
     private static final double GROUP_RADIUS = 12.0;
     // Anti-runaway cap for flood-filling a wall of untagged shulkers.
     private static final int MAX_ORGANIZE_GROUP = 64;
-    // Surprise budget: how many times a verify mismatch or failed open may trigger re-read+replan.
-    private static final int MAX_REPLANS = 2;
+    // A replan is retried as long as the last attempt moved items; this is only the anti-hang cap.
+    private static final int MAX_REPLANS = 32;
     // How long to idle for thrown overflow to hop back into the inventory before depositing anyway.
-    private static final int GROUND_WAIT_TICKS = 100;
 
     private enum Phase { READ, EXECUTE, ARRANGE, DONE }
 
@@ -95,18 +94,16 @@ public final class ChestGroupSortService {
     private static SortPlanner.Plan plan;
     private static int visitIndex = 0;
     private static int replans = 0;
+    // movedTotal as of the last replan — a replan that moves nothing is a loop, not a recovery.
+    private static int movedAtLastReplan = -1;
     // Chest indices already sorted on their final EXECUTE visit; the ARRANGE pass skips these and
     // only opens chests the move script never touched.
     private static final java.util.Set<Integer> arrangedByExecute = new HashSet<>();
     // One-shot guard for the single-player server-read fast path (re-armed each READ pass).
     private static boolean serverReadAttempted = false;
-    // Everything the bot has pulled out of group chests (carried in the inventory or thrown on the
-    // ground) and still owes back to some chest. Decremented on deposit; seeds inventoryExtra on a
+    // Everything the bot has pulled out of group chests and still owes back to some chest. Decremented on deposit; seeds inventoryExtra on a
     // replan so mid-flight items still reach their home chest.
     private static final Map<String, Integer> ferried = new HashMap<>();
-    // True once something was thrown at the player's feet this run — deposits then wait for pickup.
-    private static boolean groundPending = false;
-    private static int groundWait = 0;
 
     private static Phase phase = Phase.DONE;
     private static int cursor = 0;
@@ -470,9 +467,7 @@ public final class ChestGroupSortService {
         inventoryExtra.forEach((k, v) -> variantTotals.merge(k, v, Integer::sum));
 
         variants = buildVariants();
-        int freeInvSlots = emptyInventorySlots(client) + SortPlanner.slotsUsed(inventoryExtra, variants);
-        plan = SortPlanner.plan(snapshots, variants, inventoryExtra, freeInvSlots,
-                SortSettings.dropOverflowAtFeet());
+        plan = SortPlanner.plan(snapshots, variants, inventoryExtra, emptyInventorySlots(client));
 
         if (plan.needsBuffer()) {
             message(client, Component.translatable("latchlabel.sort.no_buffer"));
@@ -480,7 +475,6 @@ public final class ChestGroupSortService {
             return;
         }
         visitIndex = 0;
-        groundWait = 0;
         phase = Phase.EXECUTE;
         message(client, Component.translatable("latchlabel.sort.started", chests.size(), plan.visits().size()));
     }
@@ -535,11 +529,6 @@ public final class ChestGroupSortService {
             return;
         }
         SortPlanner.Visit visit = plan.visits().get(visitIndex);
-        if (shouldWaitForGround(client, visit)) {
-            groundWait++;
-            return;
-        }
-
         ChestKey chest = chests.get(visit.chestIndex());
         Ready ready = ensureOpen(client, chest);
         if (ready == Ready.WAITING) {
@@ -556,7 +545,10 @@ public final class ChestGroupSortService {
         }
 
         AbstractContainerMenu menu = client.player.containerMenu;
-        if (!verifyContents(menu, visit)) {
+        String mismatch = verifyMismatch(menu, visit);
+        if (mismatch != null) {
+            client.player.sendSystemMessage(Component.translatable("latchlabel.sort.mismatch",
+                    chest.pos().toShortString(), mismatch));
             client.player.closeContainer();
             openChest = null;
             requestReplan(client);
@@ -584,7 +576,6 @@ public final class ChestGroupSortService {
         client.player.closeContainer();
         openChest = null;
         visitIndex++;
-        groundWait = 0;
         cooldown = OP_COOLDOWN_TICKS;
         message(client, Component.translatable("latchlabel.sort.progress", visitIndex, plan.visits().size()));
     }
@@ -618,21 +609,12 @@ public final class ChestGroupSortService {
         cooldown = OP_COOLDOWN_TICKS;
     }
 
-    /** Idle (bounded) when this visit's deposits are still lying on the ground waiting for pickup. */
-    private static boolean shouldWaitForGround(Minecraft client, SortPlanner.Visit visit) {
-        if (!groundPending || groundWait >= GROUND_WAIT_TICKS) {
-            return false;
-        }
-        for (SortPlanner.Move move : visit.moves()) {
-            if (!move.pull() && countInInventory(client, move.variantKey()) < move.count()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** Chest must still hold exactly what the plan predicted; anything else means replan. */
-    private static boolean verifyContents(AbstractContainerMenu menu, SortPlanner.Visit visit) {
+    /**
+     * Chest must still hold exactly what the plan predicted. Returns null when it matches, else a
+     * short {@code variant: expected->found} diff — the run replans either way, but the diff is what
+     * tells us whether a stuck sort is a real desync or the executor diverging from the plan.
+     */
+    private static String verifyMismatch(AbstractContainerMenu menu, SortPlanner.Visit visit) {
         Map<String, Integer> found = new HashMap<>();
         for (Slot slot : menu.slots) {
             if (slot.container instanceof Inventory) {
@@ -647,17 +629,30 @@ public final class ChestGroupSortService {
                 found.merge(key, stack.getCount(), Integer::sum);
             }
         }
-        return found.equals(visit.expectedContents());
+        if (found.equals(visit.expectedContents())) {
+            return null;
+        }
+        StringBuilder diff = new StringBuilder();
+        Set<String> keys = new java.util.TreeSet<>(found.keySet());
+        keys.addAll(visit.expectedContents().keySet());
+        for (String key : keys) {
+            int want = visit.expectedContents().getOrDefault(key, 0);
+            int got = found.getOrDefault(key, 0);
+            if (want != got) {
+                diff.append(diff.isEmpty() ? "" : ", ").append(key).append(": ").append(want)
+                        .append("->").append(got);
+            }
+        }
+        return diff.toString();
     }
 
     /**
      * Pulls exactly {@code count} items of the variant out of the open chest and into the player
-     * inventory, throwing any that don't fit at the player's feet when drop-at-feet is enabled.
-     * Whole stacks shift-click across; the boundary remainder is peeled off one slot at a time.
+     * inventory. Whole stacks shift-click across; the boundary remainder is peeled off one slot at
+     * a time.
      */
     private static void pullExact(Minecraft client, AbstractContainerMenu menu, String variantKey, int count) {
         ItemStack prototype = prototypes.get(variantKey);
-        boolean dropAtFeet = SortSettings.dropOverflowAtFeet();
         int remaining = count;
         for (Slot slot : menu.slots) {
             if (remaining <= 0) {
@@ -672,19 +667,11 @@ public final class ChestGroupSortService {
             }
             int before = stack.getCount();
             if (before <= remaining) {
-                // Take the whole stack: shift-click into inventory, or throw it if the inventory is full.
+                // Take the whole stack: shift-click into the inventory (the plan guarantees it fits).
                 if (quickMove(client, menu, slot.index)) {
                     int movedToInv = before - countInSlot(menu, slot.index, variantKey);
                     remaining -= movedToInv;
                     noteFerried(variantKey, movedToInv);
-                }
-                int stillHere = countInSlot(menu, slot.index, variantKey);
-                if (stillHere > 0 && dropAtFeet) {
-                    client.gameMode.handleContainerInput(menu.containerId, slot.index, 1, ContainerInput.THROW, client.player);
-                    noteFerried(variantKey, stillHere);
-                    groundPending = true;
-                    remaining -= stillHere;
-                    movedTotal++;
                 }
             } else if (pullPartial(client, menu, slot.index, remaining)) {
                 remaining = 0;
@@ -899,11 +886,15 @@ public final class ChestGroupSortService {
     /** Any surprise (verify mismatch, chest gone mid-run) → re-read + replan, a bounded number of times. */
     private static void requestReplan(Minecraft client) {
         cooldown = OP_COOLDOWN_TICKS;
-        if (replans >= MAX_REPLANS || chests.isEmpty()) {
+        // Replanning is cheap (free in single-player, where READ opens nothing), so keep going until
+        // an attempt stops making progress — a fixed budget just ended the run half-sorted and made
+        // the user click again.
+        if (chests.isEmpty() || replans >= MAX_REPLANS || movedTotal == movedAtLastReplan) {
             phase = Phase.DONE;
             return;
         }
         replans++;
+        movedAtLastReplan = movedTotal;
         plan = null;
         snapshots.clear();
         variantTotals.clear();
@@ -1002,22 +993,6 @@ public final class ChestGroupSortService {
         return prototype != null && ItemStack.isSameItemSameComponents(prototype, now) ? now.getCount() : 0;
     }
 
-    private static int countInInventory(Minecraft client, String variantKey) {
-        ItemStack prototype = prototypes.get(variantKey);
-        if (prototype == null) {
-            return 0;
-        }
-        Inventory inv = client.player.getInventory();
-        int total = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack stack = inv.getItem(i);
-            if (!stack.isEmpty() && ItemStack.isSameItemSameComponents(prototype, stack)) {
-                total += stack.getCount();
-            }
-        }
-        return total;
-    }
-
     private static int emptyInventorySlots(Minecraft client) {
         Inventory inv = client.player.getInventory();
         int empty = 0;
@@ -1036,11 +1011,21 @@ public final class ChestGroupSortService {
     private static void finish(Minecraft client) {
         if (client.player != null) {
             client.player.closeContainer();
+            boolean unfinished = plan != null && visitIndex < plan.visits().size();
             boolean leftovers = (plan != null && !plan.complete()) || !ferried.isEmpty();
-            Component msg = leftovers
-                    ? Component.translatable("latchlabel.sort.full", chests.size())
-                    : Component.translatable("latchlabel.sort.finished", chests.size(), movedTotal);
+            Component msg;
+            if (unfinished) {
+                msg = Component.translatable("latchlabel.sort.incomplete",
+                        visitIndex, plan.visits().size());
+            } else if (leftovers) {
+                msg = Component.translatable("latchlabel.sort.full", chests.size());
+            } else {
+                msg = Component.translatable("latchlabel.sort.finished", chests.size(), movedTotal);
+            }
             message(client, msg);
+            if (unfinished) {
+                client.player.sendSystemMessage(msg); // overlay text is easy to miss; this isn't a success
+            }
             if (failedOpens > 0) {
                 client.player.sendSystemMessage(Component.translatable("latchlabel.sort.skipped", failedOpens));
             }
@@ -1069,11 +1054,10 @@ public final class ChestGroupSortService {
         plan = null;
         visitIndex = 0;
         replans = 0;
+        movedAtLastReplan = -1;
         arrangedByExecute.clear();
         serverReadAttempted = false;
         ferried.clear();
-        groundPending = false;
-        groundWait = 0;
         cursor = 0;
         cooldown = 0;
         failedOpens = 0;

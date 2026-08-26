@@ -19,9 +19,11 @@ public final class BookConfirmScreen extends Screen {
     private int panelTop;
 
     public BookConfirmScreen(Mode mode) {
-        super(Component.translatable(mode == Mode.IMPORT
-                ? "screen.latchlabel.book.import_title"
-                : "screen.latchlabel.book.export_title"));
+        super(Component.translatable(switch (mode) {
+            case IMPORT -> "screen.latchlabel.book.import_title";
+            case ERASE -> "screen.latchlabel.book.erase_title";
+            default -> "screen.latchlabel.book.export_title";
+        }));
         this.mode = mode;
     }
 
@@ -54,9 +56,15 @@ public final class BookConfirmScreen extends Screen {
 
             // A writable book already holding tags (our export format is a writable book) can also be imported.
             if (heldBookHasTags()) {
+                int actionWidth = 100;
+                int actionX = panelLeft + (PANEL_WIDTH - ((actionWidth * 2) + gap)) / 2;
                 addRenderableWidget(Button.builder(Component.translatable("screen.latchlabel.book.confirm_import"),
                                 button -> runAction(Mode.IMPORT))
-                        .pos(panelLeft + (PANEL_WIDTH / 2) - 60, buttonY - 26).size(120, 20)
+                        .pos(actionX, buttonY - 26).size(actionWidth, 20)
+                        .build());
+                addRenderableWidget(Button.builder(Component.translatable("screen.latchlabel.book.confirm_erase"),
+                                button -> McCompat.setScreen(minecraft, new BookConfirmScreen(Mode.ERASE)))
+                        .pos(actionX + actionWidth + gap, buttonY - 26).size(actionWidth, 20)
                         .build());
             }
             return;
@@ -84,6 +92,10 @@ public final class BookConfirmScreen extends Screen {
             context.centeredText(font,
                     Component.translatable("screen.latchlabel.book.import_info"),
                     panelLeft + (PANEL_WIDTH / 2), panelTop + 48, 0xFFB0B0B0);
+        } else if (mode == Mode.ERASE) {
+            context.centeredText(font,
+                    Component.translatable("screen.latchlabel.book.erase_info"),
+                    panelLeft + (PANEL_WIDTH / 2), panelTop + 48, 0xFFFF7777);
         } else {
             int tags = BookExportImportService.countCurrentTags();
             int cats = BookExportImportService.countCurrentCategories();
@@ -150,6 +162,7 @@ public final class BookConfirmScreen extends Screen {
                 );
                 resultMessage = result.message();
             }
+            case ERASE -> resultMessage = BookExportImportService.eraseHeldBook(mc);
             case EXPORT_PICKER -> {
                 return;
             }
@@ -178,6 +191,7 @@ public final class BookConfirmScreen extends Screen {
             case EXPORT_ALL -> Component.translatable("screen.latchlabel.book.confirm_export_all");
             case EXPORT_NEARBY -> Component.translatable("screen.latchlabel.book.confirm_export_nearby");
             case IMPORT -> Component.translatable("screen.latchlabel.book.confirm_import");
+            case ERASE -> Component.translatable("screen.latchlabel.book.confirm_erase");
             case EXPORT_PICKER -> Component.empty();
         };
     }
@@ -186,6 +200,7 @@ public final class BookConfirmScreen extends Screen {
         EXPORT_PICKER,
         EXPORT_ALL,
         EXPORT_NEARBY,
-        IMPORT
+        IMPORT,
+        ERASE
     }
 }

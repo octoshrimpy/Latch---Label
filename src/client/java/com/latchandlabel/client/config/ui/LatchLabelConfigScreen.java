@@ -50,7 +50,6 @@ public final class LatchLabelConfigScreen extends Screen {
     private Button moveSourceButton;
     private Button pullDestButton;
     private Button sortMethodButton;
-    private Button sortDropOverflowButton;
 
     public LatchLabelConfigScreen(Screen parent) {
         super(Component.translatable("screen.latchlabel.config.title"));
@@ -134,8 +133,6 @@ public final class LatchLabelConfigScreen extends Screen {
         context.text(font, Component.translatable("screen.latchlabel.config.pull_dest_label"), labelX, y, 0xFFE8E8E8, true);
         y += rowHeight;
         context.text(font, Component.translatable("screen.latchlabel.config.sort_method_label"), labelX, y, 0xFFE8E8E8, true);
-        y += rowHeight;
-        context.text(font, Component.translatable("screen.latchlabel.config.sort_drop_overflow_label"), labelX, y, 0xFFE8E8E8, true);
         y += rowHeight;
         context.text(font, Component.translatable("screen.latchlabel.config.detected_category_threshold_label"), labelX, y, 0xFFE8E8E8, true);
         y += rowHeight;
@@ -302,15 +299,6 @@ public final class LatchLabelConfigScreen extends Screen {
                 .pos(controlX, rowY).size(controlWidth, 20)
                 .build());
         rowY += rowHeight;
-
-        sortDropOverflowButton = addRenderableWidget(Button.builder(toggleText(SortSettings.dropOverflowAtFeet()), button -> {
-                    SortSettings.setDropOverflowAtFeet(!SortSettings.dropOverflowAtFeet());
-                    saveConfig();
-                    refreshButtonLabels();
-                })
-                .pos(controlX, rowY).size(controlWidth, 20)
-                .build());
-        rowY += rowHeight;
     }
 
     private void addDetectionThresholdControls() {
@@ -418,9 +406,6 @@ public final class LatchLabelConfigScreen extends Screen {
         }
         if (sortMethodButton != null) {
             sortMethodButton.setMessage(sortMethodText());
-        }
-        if (sortDropOverflowButton != null) {
-            sortDropOverflowButton.setMessage(toggleText(SortSettings.dropOverflowAtFeet()));
         }
     }
 

@@ -6,6 +6,7 @@ import com.mojang.blaze3d.platform.Window;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.Items;
 import org.lwjgl.glfw.GLFW;
 
 /**
@@ -35,7 +36,10 @@ public final class BookScreenPrompt {
             }
 
             if (isAltDown(client.getWindow())) {
-                McCompat.setScreen(client, new BookConfirmScreen(BookConfirmScreen.Mode.EXPORT_PICKER));
+                BookConfirmScreen.Mode mode = client.player.getMainHandItem().is(Items.WRITABLE_BOOK)
+                        ? BookConfirmScreen.Mode.EXPORT_PICKER
+                        : BookConfirmScreen.Mode.IMPORT;
+                McCompat.setScreen(client, new BookConfirmScreen(mode));
                 return;
             }
 

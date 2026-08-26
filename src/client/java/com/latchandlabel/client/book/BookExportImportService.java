@@ -30,7 +30,12 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.phys.Vec3;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -38,15 +43,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 public final class BookExportImportService {
     private static final String HEADER = "Latch & Label\n";
+    private static final String COMPRESSED_PREFIX = "gz:";
     private static final int MAX_PAGE_LENGTH = 1024;
+    private static final int MAX_DECOMPRESSED_LENGTH = 4 * 1024 * 1024;
     // Vanilla kicks on rapid ServerboundEditBookPacket ("book edited too quickly"); throttle writes.
     private static final long MIN_WRITE_INTERVAL_MS = 2000L;
     private static long lastWriteMs = 0L;
     private static final int MAX_PAGES = 100;
-    private static final int CURRENT_VERSION = 2;
+    private static final int CURRENT_VERSION = 3;
 
     private static final Gson COMPACT_GSON = new GsonBuilder()
             .disableHtmlEscaping()
@@ -122,7 +131,7 @@ public final class BookExportImportService {
         Set<Identifier> blocked = mappingService.snapshotBlockedMappings();
 
         String json = serializeToJson(tags, lastUsedCategoryId, categories, overrides, blocked, nearby);
-        String payload = HEADER + json;
+        String payload = HEADER + encodePayload(json);
 
         List<String> pages = splitIntoPages(payload);
         if (pages.size() > MAX_PAGES) {
@@ -190,9 +199,10 @@ public final class BookExportImportService {
             return ImportResult.failure(Component.translatable("latchlabel.book.error_invalid_header"));
         }
 
-        String json = fullText.substring(HEADER.length());
+        String json;
         ParsedBook parsed;
         try {
+            json = decodePayload(fullText.substring(HEADER.length()));
             parsed = deserializeFromJson(json);
         } catch (Exception e) {
             LatchLabel.LOGGER.warn("Failed to parse book data", e);
@@ -227,6 +237,30 @@ public final class BookExportImportService {
                     String.valueOf(parsed.skippedChestKeys())));
         }
         return ImportResult.success(message, tagsImported, bookData.categories.size());
+    }
+
+    public static Component eraseHeldBook(Minecraft client) {
+        if (client.player == null) {
+            return Component.translatable("latchlabel.book.error_no_player");
+        }
+
+        ItemStack heldStack = client.player.getMainHandItem();
+        if (heldStack.is(Items.WRITTEN_BOOK)) {
+            return Component.translatable("latchlabel.book.error_written_book_immutable");
+        }
+        if (!heldStack.is(Items.WRITABLE_BOOK) || !isLatchLabelBook(heldStack)) {
+            return Component.translatable("latchlabel.book.error_invalid_header");
+        }
+
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastWriteMs < MIN_WRITE_INTERVAL_MS) {
+            return Component.translatable("latchlabel.book.export_too_fast");
+        }
+
+        int slot = client.player.getInventory().getSelectedSlot();
+        client.getConnection().send(new ServerboundEditBookPacket(slot, List.of(), Optional.empty()));
+        lastWriteMs = nowMs;
+        return Component.translatable("latchlabel.book.erase_success");
     }
 
     public static boolean isLatchLabelBook(ItemStack stack) {
@@ -356,6 +390,33 @@ public final class BookExportImportService {
         }
 
         return COMPACT_GSON.toJson(root);
+    }
+
+    static String encodePayload(String json) {
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (GZIPOutputStream gzip = new GZIPOutputStream(bytes)) {
+                gzip.write(json.getBytes(StandardCharsets.UTF_8));
+            }
+            return COMPRESSED_PREFIX + Base64.getEncoder().encodeToString(bytes.toByteArray());
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to compress book data", e);
+        }
+    }
+
+    static String decodePayload(String payload) throws IOException {
+        if (!payload.startsWith(COMPRESSED_PREFIX)) {
+            return payload;
+        }
+
+        byte[] compressed = Base64.getDecoder().decode(payload.substring(COMPRESSED_PREFIX.length()));
+        try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+            byte[] json = gzip.readNBytes(MAX_DECOMPRESSED_LENGTH + 1);
+            if (json.length > MAX_DECOMPRESSED_LENGTH) {
+                throw new IOException("Decompressed book data exceeds 4 MiB");
+            }
+            return new String(json, StandardCharsets.UTF_8);
+        }
     }
 
     private static Map<ChestKey, String> filterTagsToNearby(Minecraft client, Map<ChestKey, String> tags, Vec3 originOrNull) {
