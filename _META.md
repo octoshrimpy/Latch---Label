@@ -2,7 +2,7 @@
 
 **Description:** Client-side Fabric mod for chest tagging and item finding.
 
-**Status:** active
+**Status:** on-hold
 
 **Tags:** art, bash, config, css, html, java, javascript, minecraft, mod, xml
 

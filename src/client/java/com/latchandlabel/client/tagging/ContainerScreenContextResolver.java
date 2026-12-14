@@ -18,6 +18,10 @@ import java.util.Optional;
  */
 public final class ContainerScreenContextResolver {
     private static final boolean DEBUG = Boolean.getBoolean("latchlabel.debug.container_resolve");
+    // A container right-clicked this recently is the one that's open — more reliable than the crosshair,
+    // which stays on the punched chest while the move/sort bots open the rest of its group.
+    // ponytail: a non-block container (chest minecart) opened within this window resolves to the last chest.
+    private static final long FRESH_INTERACTION_MS = 5_000L;
 
     private ContainerScreenContextResolver() {
     }
@@ -25,6 +29,13 @@ public final class ContainerScreenContextResolver {
     public static Optional<ChestKey> resolve(Minecraft client, Screen screen) {
         if (!isSupportedScreen(screen) || client == null || client.level == null) {
             return Optional.empty();
+        }
+
+        Optional<ChestKey> fresh = ContainerInteractionTracker.getRecent(FRESH_INTERACTION_MS);
+        if (fresh.isPresent() && fresh.get().dimensionId().equals(client.level.dimension().identifier())
+                && screenHandlerMatches(client, screen)) {
+            debug("Resolved container from fresh interaction: " + fresh.get().toStringKey());
+            return fresh;
         }
 
         Optional<ChestKey> fromTarget = ContainerTargeting.getTargetedContainer(client);

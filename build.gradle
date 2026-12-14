@@ -25,6 +25,7 @@ dependencies {
 
     // Optional integration: only used when ModMenu is present.
     compileOnly "com.terraformersmc:modmenu:${property('deps.modmenu')}"
+    compileOnly "org.lwjgl:lwjgl-glfw:3.4.1"
 
     testImplementation "org.junit.jupiter:junit-jupiter:5.10.3"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"

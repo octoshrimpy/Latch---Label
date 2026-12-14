@@ -6,10 +6,12 @@ import com.latchandlabel.client.data.TagScopeResolver;
 import com.latchandlabel.client.input.AltClickMoveToStorageHandler;
 import com.latchandlabel.client.input.ClientInputHandler;
 import com.latchandlabel.client.tagging.ContainerInteractionTracker;
+import com.latchandlabel.client.tagging.ContainerScreenContextResolver;
 import com.latchandlabel.client.tagging.ShulkerItemCategoryBridge;
 import com.latchandlabel.client.ui.ContainerTagButtonManager;
 import com.latchandlabel.client.dump.DumpCommand;
 import com.latchandlabel.client.dump.DumpService;
+import com.latchandlabel.client.find.ContainerObserver;
 import com.latchandlabel.client.find.FindCommand;
 import com.latchandlabel.client.find.FindHighlightRenderer;
 import com.latchandlabel.client.find.FindResultState;
@@ -44,6 +46,7 @@ public final class ClientHooks {
         ChestGroupSortService.register();
         FocusedTagBillboardRenderer.registerHud();
         FindResultsHudRenderer.registerHud();
+        ChestGroupSortService.registerHud();
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.level == null) {
                 LatchLabelClientState.storageTagReconciler().markScopeNotReady();
@@ -78,6 +81,9 @@ public final class ClientHooks {
 
         ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
             ContainerTagButtonManager.addIfSupported(client, screen, scaledWidth, scaledHeight);
+            if (ContainerScreenContextResolver.isSupportedScreen(screen)) {
+                ScreenEvents.remove(screen).register(removed -> ContainerObserver.onContainerClosed());
+            }
         });
 
         ItemTooltipCallback.EVENT.register((stack, context, type, lines) -> {
@@ -87,6 +93,7 @@ public final class ClientHooks {
         LevelRenderEvents.COLLECT_SUBMITS.register(context -> {
             InspectModeRenderer.render(context);
             FindHighlightRenderer.render(context);
+            ChestGroupSortService.renderSelection(context);
         });
 
         LatchLabel.LOGGER.info("Registered client API event hooks");

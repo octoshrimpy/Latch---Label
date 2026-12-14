@@ -31,7 +31,6 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -62,11 +61,15 @@ import java.util.Set;
 public final class ChestGroupSortService {
     private static final int OPEN_TIMEOUT_TICKS = 40;
     private static final int OP_COOLDOWN_TICKS = 3;
-    private static final double GROUP_RADIUS = 12.0;
     // Anti-runaway cap for flood-filling a wall of untagged shulkers.
     private static final int MAX_ORGANIZE_GROUP = 64;
     // A replan is retried as long as the last attempt moved items; this is only the anti-hang cap.
     private static final int MAX_REPLANS = 32;
+    // Back-to-back replans that moved nothing before the run gives up. A single one is usually the
+    // server not having caught up with our last clicks, so re-read after a settle pause instead of
+    // ending the run half-sorted and making the user click again.
+    private static final int MAX_STALLED_REPLANS = 3;
+    private static final int STALL_SETTLE_TICKS = 20;
     // How long to idle for thrown overflow to hop back into the inventory before depositing anyway.
 
     private enum Phase { READ, EXECUTE, ARRANGE, DONE }
@@ -79,10 +82,9 @@ public final class ChestGroupSortService {
     private static boolean organizeFrozen = false;
     private static List<ChestKey> chests = List.of();
 
-    // Hand-picked chests (shift + alt + right-click), sorted as their own group once alt is released.
+    // Hand-picked storages (shift + alt + right-click); alt-clicking one of them (no shift) sorts just those, ignoring tags.
     // Survives reset() — it's gesture state, not run state.
     private static final List<ChestKey> selection = new ArrayList<>();
-    private static String selectionCategory = null;
 
     // Snapshot state, rebuilt on every READ.
     private static final Map<String, ItemStack> prototypes = new LinkedHashMap<>();
@@ -96,11 +98,15 @@ public final class ChestGroupSortService {
     private static int replans = 0;
     // movedTotal as of the last replan — a replan that moves nothing is a loop, not a recovery.
     private static int movedAtLastReplan = -1;
+    private static int stalledReplans = 0;
     // Chest indices already sorted on their final EXECUTE visit; the ARRANGE pass skips these and
     // only opens chests the move script never touched.
     private static final java.util.Set<Integer> arrangedByExecute = new HashSet<>();
     // One-shot guard for the single-player server-read fast path (re-armed each READ pass).
     private static boolean serverReadAttempted = false;
+    // Post-run check: after a pass that moved items, the group is re-read and replanned; an empty plan
+    // ends the run, anything else runs as more steps instead of making the user sort again.
+    private static boolean verifying = false;
     // Everything the bot has pulled out of group chests and still owes back to some chest. Decremented on deposit; seeds inventoryExtra on a
     // replan so mid-flight items still reach their home chest.
     private static final Map<String, Integer> ferried = new HashMap<>();
@@ -121,7 +127,7 @@ public final class ChestGroupSortService {
         return active;
     }
 
-    /** Brush + right-click a tagged chest starts sorting that category's nearby group. */
+    /** Brush + alt + right-click a tagged chest sorts its touching same-category group. */
     public static void register() {
         UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
             // Never cancel the bot's own useItemOn opens (they re-fire this callback) — let them through.
@@ -146,15 +152,21 @@ public final class ChestGroupSortService {
             if (key.isEmpty()) {
                 return InteractionResult.PASS;
             }
+            // Shift hand-picks storages, any tag or none: click as many as you like, then alt-click
+            // (no shift) one of the picks and only those are sorted together, ignoring categories.
+            if (isShiftDown(client.getWindow())) {
+                toggleSelection(client, key.get());
+                return InteractionResult.FAIL;
+            }
+            if (selection.contains(key.get())) {
+                startSelection(client);
+                return InteractionResult.FAIL;
+            }
+            // Clicking outside the picks drops them and falls back to the normal group sort.
+            selection.clear();
             Optional<String> category = LatchLabelClientState.tagStore().getTag(key.get());
             if (category.isPresent()) {
-                // Shift picks chests out of the group instead of sorting: click as many as you like,
-                // release alt, and only those are sorted (as their own group).
-                if (isShiftDown(client.getWindow())) {
-                    toggleSelection(client, key.get(), category.get());
-                } else {
-                    start(client, key.get(), category.get());
-                }
+                start(client, key.get(), category.get());
                 return InteractionResult.FAIL;
             }
             // Untagged shulker: organize it with every untagged shulker of the same color it touches (transitively).
@@ -201,63 +213,55 @@ public final class ChestGroupSortService {
         return group;
     }
 
-    /**
-     * Adds (or removes, on a second click) a chest from the hand-picked selection. All picks must
-     * share the first one's category — a sort is defined by one category's items.
-     */
-    private static void toggleSelection(Minecraft client, ChestKey chest, String category) {
-        if (selection.isEmpty()) {
-            selectionCategory = category;
-        } else if (!selectionCategory.equals(category)) {
-            message(client, Component.translatable("latchlabel.sort.selection_mismatch"));
-            return;
-        }
+    /** Adds (or removes, on a second click) a storage from the hand-picked selection. */
+    private static void toggleSelection(Minecraft client, ChestKey chest) {
         if (!selection.remove(chest)) {
             selection.add(chest);
-        }
-        if (selection.isEmpty()) {
-            selectionCategory = null;
         }
         message(client, Component.translatable("latchlabel.sort.selected", selection.size()));
     }
 
-    /** Alt released with chests picked → sort exactly those, as their own group. */
-    private static void startSelectionIfReleased(Minecraft client) {
-        if (isAltDown(client.getWindow())) {
-            return;
-        }
+    /**
+     * Sorts exactly the hand-picked storages as one group, overriding their categories: organize
+     * mode, so every item already in the picks is sorted and nothing is pulled from the inventory.
+     */
+    private static void startSelection(Minecraft client) {
         List<ChestKey> group = new ArrayList<>(selection);
-        String category = selectionCategory;
         selection.clear();
-        selectionCategory = null;
-        begin(client, category, group, false);
+        startOrganize(client, group);
     }
 
     /**
-     * The chests of {@code categoryId} near the player and in {@code clickedChest}'s dimension, in
-     * fill order (index 0 fills first). Shared with the alt-punch deposit so both agree on which
-     * chest a category's items belong in.
+     * The storages of {@code categoryId} physically connected to {@code start} through face-touching
+     * storages of the same category (both halves of a double chest count), in fill order. A chest
+     * across the hall is a separate group even if it's in reach.
      */
-    public static List<ChestKey> groupInFillOrder(Minecraft client, ChestKey clickedChest, String categoryId) {
-        if (client == null || client.player == null || client.level == null) {
-            return List.of();
-        }
-        List<ChestKey> group = new ArrayList<>();
-        Vec3 origin = client.player.position();
-        for (Map.Entry<ChestKey, String> entry : LatchLabelClientState.tagStore().snapshotTags().entrySet()) {
-            if (!categoryId.equals(entry.getValue())) {
+    public static List<ChestKey> touchingGroup(Level world, ChestKey start, String categoryId) {
+        Set<ChestKey> group = new java.util.LinkedHashSet<>();
+        Set<BlockPos> visited = new HashSet<>();
+        Deque<BlockPos> queue = new ArrayDeque<>();
+        queue.add(start.pos().immutable());
+        visited.add(start.pos().immutable());
+        while (!queue.isEmpty() && group.size() < MAX_ORGANIZE_GROUP) {
+            BlockPos pos = queue.poll();
+            if (!TrackableStorage.isTrackableStorage(world.getBlockEntity(pos))) {
                 continue;
             }
-            ChestKey key = entry.getKey();
-            if (!key.dimensionId().equals(clickedChest.dimensionId())) {
+            Optional<ChestKey> key = StorageKeyResolver.resolveForWorld(world, pos);
+            if (key.isEmpty() || !LatchLabelClientState.tagStore().getTag(key.get()).filter(categoryId::equals).isPresent()) {
                 continue;
             }
-            if (key.pos().distToCenterSqr(origin) <= GROUP_RADIUS * GROUP_RADIUS) {
-                group.add(key);
+            group.add(key.get());
+            for (Direction dir : Direction.values()) {
+                BlockPos neighbor = pos.relative(dir).immutable();
+                if (visited.add(neighbor)) {
+                    queue.add(neighbor);
+                }
             }
         }
-        sortFillOrder(group);
-        return group;
+        List<ChestKey> ordered = new ArrayList<>(group);
+        sortFillOrder(ordered);
+        return ordered;
     }
 
     /** Fill highest Z first, then highest X, then highest Y. */
@@ -268,12 +272,12 @@ public final class ChestGroupSortService {
                 .thenComparingInt(k -> -k.pos().getY()));
     }
 
-    /** Begins sorting the category group that {@code clickedChest} belongs to. */
+    /** Begins sorting the touching same-category group that {@code clickedChest} belongs to. */
     public static void start(Minecraft client, ChestKey clickedChest, String categoryId) {
         if (active || client == null || client.player == null || client.level == null) {
             return;
         }
-        List<ChestKey> group = groupInFillOrder(client, clickedChest, categoryId);
+        List<ChestKey> group = touchingGroup(client.level, clickedChest, categoryId);
         if (group.isEmpty()) {
             return;
         }
@@ -296,18 +300,14 @@ public final class ChestGroupSortService {
         chests = group;
         phase = Phase.READ;
         active = true;
+        log("begin {} category={} chests={}", organize ? "organize" : "category", category,
+                group.stream().map(k -> k.pos().toShortString()).toList());
         message(client, Component.translatable("latchlabel.sort.started", group.size(), "?"));
     }
 
     public static void onClientTick(Minecraft client) {
-        if (!active && !selection.isEmpty()) {
-            if (client == null || client.player == null || client.level == null) {
-                selection.clear();
-                selectionCategory = null;
-                return;
-            }
-            startSelectionIfReleased(client);
-            return;
+        if (!active && !selection.isEmpty() && (client == null || client.player == null || client.level == null)) {
+            selection.clear();
         }
         if (!active) {
             return;
@@ -360,6 +360,18 @@ public final class ChestGroupSortService {
             return;
         }
         readChest(client);
+        SortPlanner.ChestSnapshot snap = snapshots.get(snapshots.size() - 1);
+        log("read{} {} cap={} extraSlots={} {}", verifying ? "(verify)" : "", chest.pos().toShortString(),
+                snap.capacitySlots(), extraSlots(client.player.containerMenu), snap.contents());
+        if (verifying) {
+            // Open anyway: merge split stacks and fix slot order so nothing is left for a second run.
+            int before = movedTotal;
+            compactContainer(client, client.player.containerMenu);
+            arrangeChest(client, client.player.containerMenu);
+            if (movedTotal != before) {
+                log("verify tidied {} merges={}", chest.pos().toShortString(), movedTotal - before);
+            }
+        }
         client.player.closeContainer();
         openChest = null;
         cursor++;
@@ -428,6 +440,7 @@ public final class ChestGroupSortService {
             local.add(snapshotFromStacks(slots));
         }
         snapshots.addAll(local);
+        log("read from integrated server: {}", local);
         return true;
     }
 
@@ -469,12 +482,23 @@ public final class ChestGroupSortService {
         variants = buildVariants();
         plan = SortPlanner.plan(snapshots, variants, inventoryExtra, emptyInventorySlots(client));
 
+        log("plan verifying={} visits={} complete={} needsBuffer={} ferried={} freeInv={}", verifying,
+                plan.visits().size(), plan.complete(), plan.needsBuffer(), ferried, emptyInventorySlots(client));
+        for (SortPlanner.Visit v : plan.visits()) {
+            log("  visit {} arrange={} expect={} moves={}", chests.get(v.chestIndex()).pos().toShortString(),
+                    v.arrange(), v.expectedContents(), v.moves());
+        }
         if (plan.needsBuffer()) {
             message(client, Component.translatable("latchlabel.sort.no_buffer"));
             reset();
             return;
         }
         visitIndex = 0;
+        if (verifying && plan.visits().isEmpty()) {
+            phase = Phase.DONE;
+            return;
+        }
+        verifying = false;
         phase = Phase.EXECUTE;
         message(client, Component.translatable("latchlabel.sort.started", chests.size(), plan.visits().size()));
     }
@@ -494,9 +518,22 @@ public final class ChestGroupSortService {
                 case CREATIVE -> String.format("%08d",
                         creativeOrder().getOrDefault(stack.getItem(), Integer.MAX_VALUE)) + "|" + registryId;
             };
-            out.put(key, new SortPlanner.Variant(key, sortKey, stack.getItem().getDefaultMaxStackSize()));
+            // Same item with different components (enchants, potions, damage) would otherwise tie and fall
+            // back to the discovery-order key, reshuffling them on every run.
+            sortKey += "|" + componentsKey(stack);
+            out.put(key, new SortPlanner.Variant(key, sortKey, stack.getMaxStackSize()));
         }
         return out;
+    }
+
+    /** Stable text for a stack's component patch, independent of the order components arrived in. */
+    private static String componentsKey(ItemStack stack) {
+        List<String> parts = new ArrayList<>();
+        for (net.minecraft.core.component.TypedDataComponent<?> component : stack.getComponents()) {
+            parts.add(component.toString());
+        }
+        parts.sort(null);
+        return String.join(",", parts);
     }
 
     // Item → position in the creative search tab. Built once per run; left unbuilt (retried) if the
@@ -535,11 +572,15 @@ public final class ChestGroupSortService {
             return;
         }
         if (ready == Ready.FAILED) {
-            // A chest stopped opening mid-run — re-read from scratch (READ drops the dead chest and
-            // the plan is recomputed against reality) rather than corrupting the current visit indices.
+            // A chest stopped opening mid-run (usually out of reach) — drop it and re-read from scratch
+            // rather than corrupting the current visit indices. It must be dropped here: the
+            // single-player READ reads straight from the server and would happily re-plan around it,
+            // failing on the same chest every pass until the run gave up half-sorted.
             client.player.closeContainer();
             failedOpens++;
             openChest = null;
+            chests.remove(visit.chestIndex());
+            movedAtLastReplan = -1; // the group shrank, which is progress even if nothing moved
             requestReplan(client);
             return;
         }
@@ -547,6 +588,7 @@ public final class ChestGroupSortService {
         AbstractContainerMenu menu = client.player.containerMenu;
         String mismatch = verifyMismatch(menu, visit);
         if (mismatch != null) {
+            log("mismatch {} {}", chest.pos().toShortString(), mismatch);
             client.player.sendSystemMessage(Component.translatable("latchlabel.sort.mismatch",
                     chest.pos().toShortString(), mismatch));
             client.player.closeContainer();
@@ -573,6 +615,8 @@ public final class ChestGroupSortService {
             arrangedByExecute.add(visit.chestIndex());
         }
 
+        log("visited {} ({}/{}) now={} extraSlots={} ferried={}", chest.pos().toShortString(), visitIndex + 1,
+                plan.visits().size(), menuContents(menu), extraSlots(menu), ferried);
         client.player.closeContainer();
         openChest = null;
         visitIndex++;
@@ -590,7 +634,11 @@ public final class ChestGroupSortService {
             cursor++;
         }
         if (cursor >= chests.size()) {
-            phase = Phase.DONE;
+            if (plan != null && !plan.visits().isEmpty() && replans < MAX_REPLANS) {
+                startVerify();
+            } else {
+                phase = Phase.DONE;
+            }
             return;
         }
         ChestKey chest = chests.get(cursor);
@@ -600,8 +648,12 @@ public final class ChestGroupSortService {
         }
         if (ready == Ready.READY) {
             AbstractContainerMenu menu = client.player.containerMenu;
+            int before = movedTotal;
             compactContainer(client, menu);
             arrangeChest(client, menu);
+            log("arrange {} merges={}", chest.pos().toShortString(), movedTotal - before);
+        } else {
+            log("arrange {} failed to open", chest.pos().toShortString());
         }
         client.player.closeContainer();
         openChest = null;
@@ -889,9 +941,14 @@ public final class ChestGroupSortService {
         // Replanning is cheap (free in single-player, where READ opens nothing), so keep going until
         // an attempt stops making progress — a fixed budget just ended the run half-sorted and made
         // the user click again.
-        if (chests.isEmpty() || replans >= MAX_REPLANS || movedTotal == movedAtLastReplan) {
+        stalledReplans = movedTotal == movedAtLastReplan ? stalledReplans + 1 : 0;
+        log("replan #{} stalled={} moved={}", replans + 1, stalledReplans, movedTotal);
+        if (chests.isEmpty() || replans >= MAX_REPLANS || stalledReplans >= MAX_STALLED_REPLANS) {
             phase = Phase.DONE;
             return;
+        }
+        if (stalledReplans > 0) {
+            cooldown = STALL_SETTLE_TICKS;
         }
         replans++;
         movedAtLastReplan = movedTotal;
@@ -901,6 +958,58 @@ public final class ChestGroupSortService {
         arrangedByExecute.clear();
         serverReadAttempted = false;
         cursor = 0;
+        phase = Phase.READ;
+    }
+
+    private static void log(String format, Object... args) {
+        com.latchandlabel.client.LatchLabel.LOGGER.info("[sort] " + format, args);
+    }
+
+    /** Sortable contents of the open container as variant -> count. */
+    private static Map<String, Integer> menuContents(AbstractContainerMenu menu) {
+        Map<String, Integer> found = new java.util.TreeMap<>();
+        for (Slot slot : menu.slots) {
+            String key = slot.container instanceof Inventory || slot.getItem().isEmpty() ? null : sortableKey(slot.getItem(), false);
+            if (key != null) {
+                found.merge(key, slot.getItem().getCount(), Integer::sum);
+            }
+        }
+        return found;
+    }
+
+    /** Slots the open container's sortable items use beyond the minimum (split stacks). */
+    private static int extraSlots(AbstractContainerMenu menu) {
+        int used = 0;
+        int ideal = 0;
+        Map<String, ItemStack> kinds = new HashMap<>();
+        for (Slot slot : menu.slots) {
+            ItemStack stack = slot.getItem();
+            String key = slot.container instanceof Inventory || stack.isEmpty() ? null : sortableKey(stack, false);
+            if (key != null) {
+                used++;
+                kinds.putIfAbsent(key, stack);
+            }
+        }
+        for (Map.Entry<String, Integer> e : menuContents(menu).entrySet()) {
+            ideal += (e.getValue() + kinds.get(e.getKey()).getMaxStackSize() - 1) / kinds.get(e.getKey()).getMaxStackSize();
+        }
+        return used - ideal;
+    }
+
+    /** Re-reads the whole group after a finished pass. Every chest is arranged by now, so keep them marked. */
+    private static void startVerify() {
+        log("verify pass after {} moves", movedTotal);
+        verifying = true;
+        replans++;
+        plan = null;
+        snapshots.clear();
+        variantTotals.clear();
+        for (int i = 0; i < chests.size(); i++) {
+            arrangedByExecute.add(i);
+        }
+        serverReadAttempted = false;
+        cursor = 0;
+        cooldown = OP_COOLDOWN_TICKS;
         phase = Phase.READ;
     }
 
@@ -1009,6 +1118,8 @@ public final class ChestGroupSortService {
     }
 
     private static void finish(Minecraft client) {
+        log("finish moved={} replans={} failedOpens={} ferried={} planVisits={} visitIndex={}", movedTotal, replans,
+                failedOpens, ferried, plan == null ? -1 : plan.visits().size(), visitIndex);
         if (client.player != null) {
             client.player.closeContainer();
             boolean unfinished = plan != null && visitIndex < plan.visits().size();
@@ -1055,8 +1166,10 @@ public final class ChestGroupSortService {
         visitIndex = 0;
         replans = 0;
         movedAtLastReplan = -1;
+        stalledReplans = 0;
         arrangedByExecute.clear();
         serverReadAttempted = false;
+        verifying = false;
         ferried.clear();
         cursor = 0;
         cooldown = 0;
@@ -1064,23 +1177,84 @@ public final class ChestGroupSortService {
         movedTotal = 0;
     }
 
+    // Sort status gets its own line above the vanilla action bar so it doesn't fight other overlay messages.
+    private static final long HUD_SHOW_MS = 3000L;
+    private static final long HUD_FADE_MS = 500L;
+    private static Component hudText = null;
+    private static long hudShownMs = 0L;
+
     private static void message(Minecraft client, Component text) {
-        if (client.player != null) {
-            client.player.sendOverlayMessage(text);
+        hudText = text;
+        hudShownMs = System.currentTimeMillis();
+    }
+
+    public static void registerHud() {
+        net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry.attachElementBefore(
+                net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements.CHAT,
+                net.minecraft.resources.Identifier.fromNamespaceAndPath(com.latchandlabel.client.LatchLabel.MOD_ID, "sort_status"),
+                (context, tickCounter) -> {
+                    Minecraft client = Minecraft.getInstance();
+                    if (hudText == null || client.player == null) {
+                        return;
+                    }
+                    // Stays up while a run is going; fades out once it's over.
+                    long age = active ? 0L : System.currentTimeMillis() - hudShownMs;
+                    if (age >= HUD_SHOW_MS + HUD_FADE_MS) {
+                        hudText = null;
+                        return;
+                    }
+                    int alpha = age <= HUD_SHOW_MS ? 255 : (int) (255 * (1 - (age - HUD_SHOW_MS) / (double) HUD_FADE_MS));
+                    if (alpha < 8) {
+                        return;
+                    }
+                    // Vanilla action bar sits at guiHeight - 68; one line above it.
+                    int x = context.guiWidth() / 2 - client.font.width(hudText) / 2;
+                    int y = context.guiHeight() - 68 - 12;
+                    context.text(client.font, hudText, x, y, (alpha << 24) | 0xFFFFFF);
+                });
+    }
+
+    private static final float SELECTION_THICKNESS = 0.024f;
+
+    /** Yellow outline on every hand-picked storage. */
+    public static void renderSelection(net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext context) {
+        Minecraft client = Minecraft.getInstance();
+        if (selection.isEmpty() || client.level == null || McCompat.mainCamera(client) == null) {
+            return;
         }
+        List<net.minecraft.world.phys.AABB> boxes = new ArrayList<>();
+        for (ChestKey key : selection) {
+            com.latchandlabel.client.targeting.StorageRenderShapeResolver.resolveBox(client.level, key)
+                    .ifPresent(box -> boxes.add(box.inflate(0.002)));
+        }
+        if (boxes.isEmpty()) {
+            return;
+        }
+        Vec3 cam = McCompat.mainCamera(client).position();
+        com.mojang.blaze3d.vertex.PoseStack matrices = context.poseStack();
+        matrices.pushPose();
+        matrices.translate(-cam.x, -cam.y, -cam.z);
+        context.submitNodeCollector().submitCustomGeometry(matrices,
+                com.latchandlabel.client.render.RenderLayerCompat.debugFilledBox(), (pose, consumer) -> {
+                    for (net.minecraft.world.phys.AABB box : boxes) {
+                        com.latchandlabel.client.render.ThickOutlineRenderer.drawThickOutline(
+                                pose, consumer, box, SELECTION_THICKNESS, 1.0f, 0.9f, 0.1f, 0.9f);
+                    }
+                });
+        matrices.popPose();
     }
 
     private static boolean isShiftDown(Window window) {
         return window != null && (
-                InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_SHIFT)
-                        || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_SHIFT)
+                McCompat.isKeyDown(InputConstants.KEY_LSHIFT)
+                        || McCompat.isKeyDown(InputConstants.KEY_RSHIFT)
         );
     }
 
     private static boolean isAltDown(Window window) {
         return window != null && (
-                InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_ALT)
-                        || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_ALT)
+                McCompat.isKeyDown(InputConstants.KEY_LALT)
+                        || McCompat.isKeyDown(InputConstants.KEY_RALT)
         );
     }
 }

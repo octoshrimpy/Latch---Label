@@ -44,13 +44,17 @@ public final class ContainerInteractionTracker {
     }
 
     public static Optional<ChestKey> getRecent() {
+        return getRecent(INTERACTION_TTL_MS);
+    }
+
+    public static Optional<ChestKey> getRecent(long maxAgeMs) {
         Interaction interaction = LAST_INTERACTION.get();
         if (interaction == null) {
             return Optional.empty();
         }
 
         long ageMs = System.currentTimeMillis() - interaction.epochMs();
-        if (ageMs > INTERACTION_TTL_MS) {
+        if (ageMs > maxAgeMs) {
             return Optional.empty();
         }
 

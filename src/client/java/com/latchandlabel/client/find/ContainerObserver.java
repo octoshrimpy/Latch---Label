@@ -17,10 +17,15 @@ import java.util.Set;
 /**
  * Records the contents of any container the player opens into the persistent observed index.
  * This is the only reliable way the client learns what is inside a chest, so it's the sole
- * feed for content-based {@code /find}.
+ * feed for content-based {@code /find}. Recorded on open and again on close, so whatever the
+ * player (or the move/sort bots) took out or put in is what the index keeps.
  */
 public final class ContainerObserver {
     private static volatile long lastContentsSyncMs = 0L;
+    // The open container and the chest it was resolved to on open; the close re-record reuses the key
+    // rather than re-resolving, since by then the screen is gone.
+    private static AbstractContainerMenu openMenu = null;
+    private static ChestKey openKey = null;
 
     private ContainerObserver() {
     }
@@ -52,20 +57,41 @@ public final class ContainerObserver {
         if (key.isEmpty()) {
             return;
         }
+        openMenu = handler;
+        openKey = key.get();
+        record(client, handler, key.get());
+    }
 
+    /** Container screen closed (by the player, a bot, or the server): re-record its final contents. */
+    public static void onContainerClosed() {
+        Minecraft client = Minecraft.getInstance();
+        if (openMenu != null && client != null && client.player != null) {
+            record(client, openMenu, openKey);
+        }
+        openMenu = null;
+        openKey = null;
+    }
+
+    private static void record(Minecraft client, AbstractContainerMenu handler, ChestKey key) {
         // Chest slots are every slot not backed by the player's own inventory.
         Object playerInventory = client.player.getInventory();
         Set<Item> items = new LinkedHashSet<>();
+        boolean full = true;
         for (var slot : handler.slots) {
             if (slot.container == playerInventory) {
                 continue;
             }
             ItemStack stack = slot.getItem();
-            if (!stack.isEmpty()) {
-                items.add(stack.getItem());
+            if (stack.isEmpty()) {
+                full = false;
+                continue;
+            }
+            items.add(stack.getItem());
+            if (stack.getCount() < stack.getMaxStackSize()) {
+                full = false;
             }
         }
 
-        LatchLabelClientState.observedIndexStore().record(key.get(), items);
+        LatchLabelClientState.observedIndexStore().record(key, items, full);
     }
 }

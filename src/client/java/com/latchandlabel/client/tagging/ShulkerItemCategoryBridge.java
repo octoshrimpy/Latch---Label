@@ -75,7 +75,9 @@ public final class ShulkerItemCategoryBridge {
                 return InteractionResult.PASS;
             }
 
-            resolveCategoryIdForStack(handStack).ifPresent(categoryId -> {
+            // Only a tag remembered from breaking a tagged shulker is restored on placement; the
+            // contents-based category is just a recommendation and must not auto-tag the block.
+            rememberedCategoryId(handStack).ifPresent(categoryId -> {
                 BlockPos placementPos = resolvePlacementPos(world, hitResult.getBlockPos(), hitResult.getDirection());
                 boolean wasShulkerAtTarget = world.getBlockState(placementPos).getBlock() instanceof ShulkerBoxBlock;
                 long nowMs = System.currentTimeMillis();
@@ -116,12 +118,13 @@ public final class ShulkerItemCategoryBridge {
             return Optional.empty();
         }
 
+        Optional<String> remembered = rememberedCategoryId(stack);
+        return remembered.isPresent() ? remembered : uniformContentCategory(stack);
+    }
+
+    private static Optional<String> rememberedCategoryId(ItemStack stack) {
         String fingerprint = fingerprint(stack);
-        String remembered = fingerprint == null ? null : CATEGORY_BY_FINGERPRINT.get(fingerprint);
-        if (remembered != null) {
-            return Optional.of(remembered);
-        }
-        return uniformContentCategory(stack);
+        return Optional.ofNullable(fingerprint == null ? null : CATEGORY_BY_FINGERPRINT.get(fingerprint));
     }
 
     /**

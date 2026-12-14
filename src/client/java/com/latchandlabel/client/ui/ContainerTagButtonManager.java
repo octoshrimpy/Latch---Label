@@ -31,7 +31,7 @@ import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.network.chat.Component;
-import org.lwjgl.glfw.GLFW;
+import com.mojang.blaze3d.platform.InputConstants;
 
 import java.util.Optional;
 import java.util.LinkedHashMap;
@@ -117,7 +117,7 @@ public final class ContainerTagButtonManager {
         BUTTONS.put(screen, registration);
 
         ScreenMouseEvents.afterMouseClick(screen).register((currentScreen, clickContext, consumed) -> {
-            if (consumed || clickContext.button() != GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+            if (consumed || clickContext.button() != InputConstants.MOUSE_BUTTON_RIGHT) {
                 return consumed;
             }
 
@@ -685,7 +685,7 @@ public final class ContainerTagButtonManager {
     }
 
     private static int maxInsertCount(Slot slot, ItemStack stack) {
-        return Math.min(stack.getItem().getDefaultMaxStackSize(), slot.getMaxStackSize(stack));
+        return Math.min(stack.getMaxStackSize(), slot.getMaxStackSize(stack));
     }
 
     private static void pickup(Minecraft client, AbstractContainerMenu handler, int slotId) {

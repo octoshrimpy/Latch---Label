@@ -33,7 +33,6 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.List;
 import java.util.Optional;
@@ -83,15 +82,21 @@ public final class AltClickMoveToStorageHandler {
                 return InteractionResult.FAIL;
             }
 
+            // Both moves act on the punched chest's *touching group* (same-category storages connected
+            // to it), walking it in fill order: a push spills from a full chest into the next, a pull
+            // evicts strays from every chest in the group. Same-category chests elsewhere are left alone.
+            List<ChestKey> queue = ChestGroupSortService.touchingGroup(world, resolved.get(), categoryId.get());
+            if (!pullNonMatching && !queue.isEmpty()
+                    && queue.stream().allMatch(LatchLabelClientState.observedIndexStore()::isFull)) {
+                sendActionBar(client, Component.translatable("latchlabel.drop.group_already_full"));
+                return InteractionResult.FAIL;
+            }
+
             AutoMoveOperation operation = pullNonMatching
                     ? AutoMoveOperation.PULL_NON_MATCHING_FROM_STORAGE
                     : AutoMoveOperation.PUSH_MATCHING_TO_STORAGE;
             sendActionBar(client, Component.translatable(operation.startingTranslationKey()));
 
-            // Both moves act on the *category group*, not just the punched chest, walking it in the
-            // same fill order the sort uses: a push lands items where a sort would put them (a full
-            // chest spills into the next), a pull evicts strays from every chest in the group.
-            List<ChestKey> queue = ChestGroupSortService.groupInFillOrder(client, resolved.get(), categoryId.get());
             ChestKey target = queue.isEmpty() ? resolved.get() : queue.get(0);
             List<ChestKey> rest = queue.isEmpty() ? List.of() : List.copyOf(queue.subList(1, queue.size()));
 
@@ -197,8 +202,8 @@ public final class AltClickMoveToStorageHandler {
 
     private static boolean isShiftDown(Window window) {
         return window != null && (
-                InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_SHIFT)
-                        || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_SHIFT)
+                McCompat.isKeyDown(InputConstants.KEY_LSHIFT)
+                        || McCompat.isKeyDown(InputConstants.KEY_RSHIFT)
         );
     }
 
@@ -265,8 +270,8 @@ public final class AltClickMoveToStorageHandler {
 
     private static boolean isAltDown(Window window) {
         return window != null && (
-                InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_ALT)
-                        || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_ALT)
+                McCompat.isKeyDown(InputConstants.KEY_LALT)
+                        || McCompat.isKeyDown(InputConstants.KEY_RALT)
         );
     }
 

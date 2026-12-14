@@ -80,10 +80,12 @@ public final class FindScanService {
 
             MatchType matchType = MatchType.NONE;
             Optional<Set<Item>> observed = LatchLabelClientState.observedIndexStore().itemsFor(key);
+            boolean stale = LatchLabelClientState.observedIndexStore().isStale(key);
             if (observed.isPresent() && containsAny(observed.get(), targetItem, matchSet)) {
-                matchType = LatchLabelClientState.observedIndexStore().isStale(key)
-                        ? MatchType.KNOWN_STALE : MatchType.KNOWN;
-            } else if (targetCategoryId != null && isTaggedWith(key, targetCategoryId)) {
+                matchType = stale ? MatchType.KNOWN_STALE : MatchType.KNOWN;
+            } else if ((observed.isEmpty() || stale) && targetCategoryId != null && isTaggedWith(key, targetCategoryId)) {
+                // Only guess for chests we haven't seen inside (or that changed since); one we saw
+                // without the item is a known miss, not a maybe.
                 matchType = MatchType.LIKELY;
             }
             if (matchType == MatchType.NONE) {

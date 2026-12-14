@@ -8,6 +8,7 @@ import com.latchandlabel.client.input.ClientInputHandler;
 import com.latchandlabel.client.model.Category;
 import com.latchandlabel.client.model.ChestKey;
 import com.latchandlabel.client.render.CornerBracketRenderer;
+import com.latchandlabel.client.sort.ChestGroupSortService;
 import com.latchandlabel.client.render.RenderLayerCompat;
 import com.latchandlabel.client.tagging.ShulkerItemCategoryBridge;
 import com.latchandlabel.client.render.ThickOutlineRenderer;
@@ -25,6 +26,7 @@ import net.minecraft.world.level.Level;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -40,12 +42,10 @@ public final class InspectModeRenderer {
     private static final float BRACKET_LEG_LENGTH = 0.22f;
     private static final float PLAIN_ALPHA = 0.45f;
     private static final float FULL_OUTLINE_ALPHA = 0.15f;
+    private static final float GROUP_FULL_ALPHA = 0.8f;
     private static final float INV_TARGET_ALPHA = 0.85f;
-    private static final float HELD_MATCH_ALPHA = 0.95f;
     private static final double LOD_MID_DISTANCE = 24.0;
     private static final double FRUSTUM_MARGIN = 0.06;
-    private static final double MATCH_PULSE_SPEED_RADIANS = 6.0;
-    private static final double MARKER_BOB_AMPLITUDE = 0.06;
 
     private InspectModeRenderer() {
     }
@@ -70,16 +70,14 @@ public final class InspectModeRenderer {
         Frustum frustum = context.levelState().cameraRenderState.cullFrustum;
 
         Map<ChestKey, String> tags = LatchLabelClientState.tagStore().snapshotTags();
-        // Held/inventory matches only apply while actively inspecting; always-on shows plain borders only.
-        Optional<String> heldItemCategoryId = inspect
-                ? categoryIdFor(client.player.getMainHandItem())
-                : Optional.empty();
+        // Inventory matches only apply while actively inspecting; always-on shows plain borders only.
         boolean isAltDown = inspect && ClientInputHandler.isAltDown();
         Set<String> inventoryCategoryIds = isAltDown ? collectMoveCategoryIds(client) : Set.of();
-        double pulse = 0.5 + (0.5 * Math.sin((System.currentTimeMillis() / 1000.0) * MATCH_PULSE_SPEED_RADIANS));
 
         List<InspectCandidate> candidates = new ArrayList<>();
         Set<ChestKey> renderedKeys = new HashSet<>();
+        // Per-frame memo: chest → whether its whole touching same-category group is full.
+        Map<ChestKey, Boolean> groupFull = new HashMap<>();
         for (Map.Entry<ChestKey, String> entry : tags.entrySet()) {
             ChestKey key = StorageKeyResolver.normalizeForWorld(world, entry.getKey());
             if (!key.dimensionId().equals(dimensionId)) {
@@ -108,12 +106,16 @@ public final class InspectModeRenderer {
                 continue;
             }
 
-            boolean matchesHeldCategory = heldItemCategoryId
-                    .filter(entry.getValue()::equals)
-                    .isPresent();
             boolean isFull = StorageFullness.isStorageFull(world, key.pos());
+            if (isFull && !groupFull.containsKey(key)) {
+                List<ChestKey> group = ChestGroupSortService.touchingGroup(world, key, entry.getValue());
+                boolean all = group.stream().allMatch(LatchLabelClientState.observedIndexStore()::isFull);
+                group.forEach(member -> groupFull.put(member, all));
+                groupFull.putIfAbsent(key, all);
+            }
+            boolean isGroupFull = isFull && groupFull.get(key);
             boolean matchesInventoryCategory = !isFull && inventoryCategoryIds.contains(entry.getValue());
-            if (!matchesHeldCategory && !matchesInventoryCategory && distanceSq > midDistanceSq && (((key.hashCode() ^ (int) frameParity) & 1) != 0)) {
+            if (!matchesInventoryCategory && distanceSq > midDistanceSq && (((key.hashCode() ^ (int) frameParity) & 1) != 0)) {
                 continue;
             }
 
@@ -122,7 +124,7 @@ public final class InspectModeRenderer {
             float g = ((rgb >> 8) & 0xFF) / 255.0f;
             float b = (rgb & 0xFF) / 255.0f;
 
-            candidates.add(new InspectCandidate(box, distanceSq, matchesHeldCategory, matchesInventoryCategory, isFull, r, g, b));
+            candidates.add(new InspectCandidate(box, distanceSq, matchesInventoryCategory, isFull, isGroupFull, r, g, b));
         }
 
         if (candidates.isEmpty()) {
@@ -134,7 +136,6 @@ public final class InspectModeRenderer {
         final double camX = cameraPos.x;
         final double camY = cameraPos.y;
         final double camZ = cameraPos.z;
-        final double finalPulse = pulse;
         final List<InspectCandidate> finalCandidates = candidates;
 
         PoseStack matrices = context.poseStack();
@@ -142,7 +143,6 @@ public final class InspectModeRenderer {
         matrices.translate(-camX, -camY, -camZ);
 
         context.submitNodeCollector().submitCustomGeometry(matrices, RenderLayerCompat.debugFilledBox(), (pose, consumer) -> {
-            double bob = (finalPulse - 0.5) * 2.0 * MARKER_BOB_AMPLITUDE;
             int rendered = 0;
             for (InspectCandidate candidate : finalCandidates) {
                 if (rendered >= MAX_CONTAINERS_PER_FRAME) {
@@ -154,14 +154,12 @@ public final class InspectModeRenderer {
                 float g = candidate.g();
                 float b = candidate.b();
 
-                if (candidate.isFull()) {
+                if (candidate.isGroupFull()) {
+                    // Whole touching group is full: nowhere left for this category — solid red.
+                    ThickOutlineRenderer.drawThickOutline(pose, consumer, box, OUTLINE_THICKNESS, 1.0f, 0.15f, 0.15f, GROUP_FULL_ALPHA);
+                } else if (candidate.isFull()) {
                     // Full storage: faint full outline, no target cue.
                     ThickOutlineRenderer.drawThickOutline(pose, consumer, box, OUTLINE_THICKNESS, r, g, b, FULL_OUTLINE_ALPHA);
-                } else if (candidate.matchesHeldCategory()) {
-                    // Item you're holding goes here: brackets + floating marker + breathing alpha.
-                    float a = HELD_MATCH_ALPHA * (float) (0.7 + 0.3 * finalPulse);
-                    CornerBracketRenderer.drawCornerBrackets(pose, consumer, box, BRACKET_THICKNESS, BRACKET_LEG_LENGTH, r, g, b, a);
-                    CornerBracketRenderer.drawMarker(pose, consumer, box, bob, r, g, b, a);
                 } else if (candidate.matchesInventoryCategory()) {
                     // Something in your inventory goes here: brackets, no marker.
                     CornerBracketRenderer.drawCornerBrackets(pose, consumer, box, BRACKET_THICKNESS, BRACKET_LEG_LENGTH, r, g, b, INV_TARGET_ALPHA);
@@ -210,9 +208,9 @@ public final class InspectModeRenderer {
     private record InspectCandidate(
             AABB box,
             double distanceSq,
-            boolean matchesHeldCategory,
             boolean matchesInventoryCategory,
             boolean isFull,
+            boolean isGroupFull,
             float r,
             float g,
             float b

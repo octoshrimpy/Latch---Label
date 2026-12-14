@@ -1,5 +1,6 @@
 package com.latchandlabel.client.config;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
@@ -88,10 +89,10 @@ public final class ClientConfigManager {
         ));
         DumpSettings.setQueueMode(asBoolean(root.get("dumpQueueMode"), false));
         DumpSettings.setDumpRange(asInt(root.get("dumpRange"), 16));
-        KeybindSettings.setOpenPickerKeyCode(asInt(root.get("openPickerKeyCode"), 66));
-        KeybindSettings.setFindShortcutKeyCode(asInt(root.get("findShortcutKeyCode"), -1));
-        KeybindSettings.setMoveToStorageKeyCode(asInt(root.get("moveToStorageKeyCode"), -1));
-        KeybindSettings.setFindCycleKeyCode(asInt(root.get("findCycleKeyCode"), -1));
+        KeybindSettings.setOpenPickerKeyCode(asInt(root.get("openPickerKeyCode"), InputConstants.KEY_B));
+        KeybindSettings.setFindShortcutKeyCode(asInt(root.get("findShortcutKeyCode"), InputConstants.UNKNOWN.getValue()));
+        KeybindSettings.setMoveToStorageKeyCode(asInt(root.get("moveToStorageKeyCode"), InputConstants.UNKNOWN.getValue()));
+        KeybindSettings.setFindCycleKeyCode(asInt(root.get("findCycleKeyCode"), InputConstants.UNKNOWN.getValue()));
         MultiplayerWorldProfileSettings.replaceProfilesByServerScope(parseProfiles(root.get("multiplayerWorldProfiles")));
         ClientInputHandler.reloadFromSettings();
 
@@ -132,10 +133,10 @@ public final class ClientConfigManager {
         ContainerDetectionSettings.setDetectedCategoryThresholdPercent(ContainerDetectionSettings.defaultDetectedCategoryThresholdPercent());
         DumpSettings.setQueueMode(false);
         DumpSettings.setDumpRange(16);
-        KeybindSettings.setOpenPickerKeyCode(66);
-        KeybindSettings.setFindShortcutKeyCode(-1);
-        KeybindSettings.setMoveToStorageKeyCode(-1);
-        KeybindSettings.setFindCycleKeyCode(-1);
+        KeybindSettings.setOpenPickerKeyCode(InputConstants.KEY_B);
+        KeybindSettings.setFindShortcutKeyCode(InputConstants.UNKNOWN.getValue());
+        KeybindSettings.setMoveToStorageKeyCode(InputConstants.UNKNOWN.getValue());
+        KeybindSettings.setFindCycleKeyCode(InputConstants.UNKNOWN.getValue());
         MultiplayerWorldProfileSettings.replaceProfilesByServerScope(Map.of());
         ClientInputHandler.reloadFromSettings();
         writeCurrentSettings();

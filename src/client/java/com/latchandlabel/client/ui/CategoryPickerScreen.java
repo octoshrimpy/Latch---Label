@@ -16,7 +16,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
-import org.lwjgl.glfw.GLFW;
+import com.mojang.blaze3d.platform.InputConstants;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -133,7 +133,7 @@ public final class CategoryPickerScreen extends Screen {
         double mouseX = click.x();
         double mouseY = click.y();
         int button = click.button();
-        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+        if (button != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
 
@@ -194,17 +194,17 @@ public final class CategoryPickerScreen extends Screen {
         }
 
         int keyCode = keyInput.key();
-        if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+        if (keyCode == InputConstants.KEY_ESCAPE) {
             onClose();
             return true;
         }
 
-        if (keyCode == GLFW.GLFW_KEY_DELETE || keyCode == GLFW.GLFW_KEY_BACKSPACE) {
+        if (keyCode == InputConstants.KEY_DELETE || keyCode == InputConstants.KEY_BACKSPACE) {
             clearAndClose();
             return true;
         }
 
-        if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
+        if (keyCode == InputConstants.KEY_RETURN || keyCode == InputConstants.KEY_NUMPADENTER) {
             if (pendingSelectionId != null) {
                 selectAndClose(pendingSelectionId);
                 return true;
@@ -215,7 +215,7 @@ public final class CategoryPickerScreen extends Screen {
             }
         }
 
-        int digit = keyCode - GLFW.GLFW_KEY_1;
+        int digit = keyCode - InputConstants.KEY_1;
         if (digit >= 0 && digit <= 8) {
             if (digit < filteredCategories.size()) {
                 selectAndClose(filteredCategories.get(digit).id());

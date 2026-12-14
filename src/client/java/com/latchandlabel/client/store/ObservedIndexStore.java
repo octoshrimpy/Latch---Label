@@ -60,13 +60,20 @@ public final class ObservedIndexStore {
         Runtime.getRuntime().addShutdownHook(new Thread(this::flushAll, "latchlabel-observed-flush"));
     }
 
-    public synchronized void record(ChestKey key, Set<Item> items) {
-        if (key == null || items == null || items.isEmpty()) {
+    /** Records a chest's contents; an empty set is a real observation (known-empty), not "unknown". */
+    public synchronized void record(ChestKey key, Set<Item> items, boolean full) {
+        if (key == null || items == null) {
             return;
         }
         // Fresh observation always clears any staleness flag.
         ScopeIndex index = scope(activeScopeId());
-        index.put(key, new Entry(Set.copyOf(items), System.currentTimeMillis(), 0L));
+        index.put(key, new Entry(Set.copyOf(items), System.currentTimeMillis(), 0L, full));
+    }
+
+    /** True if the chest was full (every slot a max stack) when last observed. */
+    public synchronized boolean isFull(ChestKey key) {
+        Entry entry = key == null ? null : scope(activeScopeId()).entries.get(key);
+        return entry != null && entry.full();
     }
 
     /**
@@ -109,7 +116,7 @@ public final class ObservedIndexStore {
         return byScope.computeIfAbsent(scopeId, id -> ScopeIndex.load(scopesDir.resolve(id).resolve(FILE_NAME)));
     }
 
-    private record Entry(Set<Item> items, long observedAt, long staleSince) {
+    private record Entry(Set<Item> items, long observedAt, long staleSince, boolean full) {
         boolean stale() {
             return staleSince != 0L;
         }
@@ -149,7 +156,7 @@ public final class ObservedIndexStore {
                 return;
             }
             // In-place value update: keeps LRU position (unlike put's remove+reinsert).
-            entries.put(key, new Entry(e.items(), e.observedAt(), System.currentTimeMillis()));
+            entries.put(key, new Entry(e.items(), e.observedAt(), System.currentTimeMillis(), e.full()));
             dirty = true;
             maybeSave();
         }
@@ -191,6 +198,7 @@ public final class ObservedIndexStore {
                     JsonObject obj = e.getValue().getAsJsonObject();
                     long t = obj.has("t") ? obj.get("t").getAsLong() : System.currentTimeMillis();
                     long staleSince = obj.has("s") ? obj.get("s").getAsLong() : 0L;
+                    boolean full = obj.has("f") && obj.get("f").getAsBoolean();
                     Set<Item> items = new LinkedHashSet<>();
                     JsonArray arr = obj.getAsJsonArray("i");
                     if (arr != null) {
@@ -205,8 +213,8 @@ public final class ObservedIndexStore {
                             }
                         }
                     }
-                    if (!items.isEmpty()) {
-                        entries.put(key, new Entry(Set.copyOf(items), t, staleSince));
+                    if (!items.isEmpty() || arr == null || arr.isEmpty()) {
+                        entries.put(key, new Entry(Set.copyOf(items), t, staleSince, full));
                     } else if (arr != null && !arr.isEmpty()) {
                         LatchLabel.LOGGER.warn("[ObservedIndex] All {} items for chest {} missing from registry — entry dropped (mod removed?)",
                                 arr.size(), e.getKey());
@@ -229,6 +237,9 @@ public final class ObservedIndexStore {
                 obj.addProperty("t", e.getValue().observedAt());
                 if (e.getValue().stale()) {
                     obj.addProperty("s", e.getValue().staleSince());
+                }
+                if (e.getValue().full()) {
+                    obj.addProperty("f", true);
                 }
                 JsonArray arr = new JsonArray();
                 for (Item item : e.getValue().items()) {

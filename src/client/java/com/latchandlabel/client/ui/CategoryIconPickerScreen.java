@@ -15,7 +15,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
-import org.lwjgl.glfw.GLFW;
+import com.mojang.blaze3d.platform.InputConstants;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -128,7 +128,7 @@ public final class CategoryIconPickerScreen extends Screen {
         if (super.mouseClicked(click, consumed)) {
             return true;
         }
-        if (click.button() != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+        if (click.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
 
@@ -159,12 +159,12 @@ public final class CategoryIconPickerScreen extends Screen {
         }
 
         int keyCode = keyInput.key();
-        if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+        if (keyCode == InputConstants.KEY_ESCAPE) {
             onClose();
             return true;
         }
 
-        if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
+        if (keyCode == InputConstants.KEY_RETURN || keyCode == InputConstants.KEY_NUMPADENTER) {
             Identifier firstItem = firstVisibleItemId();
             if (firstItem != null) {
                 selectAndClose(firstItem);

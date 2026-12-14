@@ -24,7 +24,6 @@ import com.mojang.blaze3d.platform.Window;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.resources.Identifier;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.Optional;
 
@@ -45,25 +44,25 @@ public final class ClientInputHandler {
     public static void register() {
         openPickerKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.latchlabel.open_picker",
-                InputConstants.Type.KEYSYM,
+                McCompat.keyType(),
                 KeybindSettings.openPickerKeyCode(),
                 CATEGORY
         ));
         findShortcutKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.latchlabel.find_shortcut",
-                InputConstants.Type.KEYSYM,
+                McCompat.keyType(),
                 KeybindSettings.findShortcutKeyCode(),
                 CATEGORY
         ));
         moveToStorageKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.latchlabel.move_to_storage",
-                InputConstants.Type.KEYSYM,
+                McCompat.keyType(),
                 KeybindSettings.moveToStorageKeyCode(),
                 CATEGORY
         ));
         findCycleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.latchlabel.find_cycle",
-                InputConstants.Type.KEYSYM,
+                McCompat.keyType(),
                 KeybindSettings.findCycleKeyCode(),
                 CATEGORY
         ));
@@ -76,10 +75,10 @@ public final class ClientInputHandler {
             return;
         }
 
-        openPickerKey.setKey(InputConstants.Type.KEYSYM.getOrCreate(KeybindSettings.openPickerKeyCode()));
-        findShortcutKey.setKey(InputConstants.Type.KEYSYM.getOrCreate(KeybindSettings.findShortcutKeyCode()));
-        moveToStorageKey.setKey(InputConstants.Type.KEYSYM.getOrCreate(KeybindSettings.moveToStorageKeyCode()));
-        findCycleKey.setKey(InputConstants.Type.KEYSYM.getOrCreate(KeybindSettings.findCycleKeyCode()));
+        openPickerKey.setKey(McCompat.keyType().getOrCreate(KeybindSettings.openPickerKeyCode()));
+        findShortcutKey.setKey(McCompat.keyType().getOrCreate(KeybindSettings.findShortcutKeyCode()));
+        moveToStorageKey.setKey(McCompat.keyType().getOrCreate(KeybindSettings.moveToStorageKeyCode()));
+        findCycleKey.setKey(McCompat.keyType().getOrCreate(KeybindSettings.findCycleKeyCode()));
         KeyMapping.resetMapping();
     }
 
@@ -92,7 +91,7 @@ public final class ClientInputHandler {
         if (client == null || client.getWindow() == null) {
             return false;
         }
-        return isModifierDown(client.getWindow(), GLFW.GLFW_KEY_LEFT_ALT, GLFW.GLFW_KEY_RIGHT_ALT);
+        return isModifierDown(client.getWindow(), InputConstants.KEY_LALT, InputConstants.KEY_RALT);
     }
 
     private static void onEndTick(Minecraft client) {
@@ -102,8 +101,8 @@ public final class ClientInputHandler {
         }
 
         Window window = client.getWindow();
-        boolean isCtrlDown = isModifierDown(window, GLFW.GLFW_KEY_LEFT_CONTROL, GLFW.GLFW_KEY_RIGHT_CONTROL);
-        boolean isAltDown = isModifierDown(window, GLFW.GLFW_KEY_LEFT_ALT, GLFW.GLFW_KEY_RIGHT_ALT);
+        boolean isCtrlDown = isModifierDown(window, InputConstants.KEY_LCONTROL, InputConstants.KEY_RCONTROL);
+        boolean isAltDown = isModifierDown(window, InputConstants.KEY_LALT, InputConstants.KEY_RALT);
 
         inspectModeActive = InspectSettings.isInspectActive(isAltDown);
 
@@ -177,6 +176,6 @@ public final class ClientInputHandler {
     }
 
     private static boolean isModifierDown(Window window, int leftKey, int rightKey) {
-        return InputConstants.isKeyDown(window, leftKey) || InputConstants.isKeyDown(window, rightKey);
+        return McCompat.isKeyDown(leftKey) || McCompat.isKeyDown(rightKey);
     }
 }

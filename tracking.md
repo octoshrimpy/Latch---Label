@@ -566,6 +566,38 @@
 
 ---
 
+---
+
+## Deferred / Pending Verification (post-snapshot-6 stabilization)
+
+When MC 26.2 exits snapshot, verify these TODO items in code:
+
+- **`HandledScreenSlotBackgroundLayerMixin`** — `require = 0` on `@At("INVOKE", ...)` injection; verify descriptor against genSources output and raise to `require = 1`, or document why soft-failure is acceptable.
+- **`MouseButtonEvent` package** — three UI screens (`CategoryIconPickerScreen`, `CategoryItemMappingScreen`, `CategoryPickerScreen`) import `net.minecraft.client.input.MouseButtonEvent` with a `// TODO: verify` comment. Confirm after genSources.
+- **`GuiGraphicsExtractor` methods** — `FocusedTagBillboardRenderer` uses `context.guiWidth()` / `context.guiHeight()`; verify method names exist in 26.2.
+- **`getSearchTabStacks()`** — `ItemCategoryMappings.java` uses this Mojang name; verify after genSources.
+- **Snapshot MC version in release artifacts** — do not distribute snapshot builds to end users; lock releases to stable MC.
+- ~~**`ChestGroupSortService.buildPlan` unit test**~~ — resolved: planning now lives in `SortPlanner` (pure, no MC types) and is covered by `SortPlannerTest` without bootstrap.
+- **Config screen tabs** — the config screen is one flat list and is getting long; restructure into tabs (General / Find / Sorting / …) and move the Sorting rows into a Sorting tab.
+- **Brush sort executor — slot-mechanic fixes (done)**: three bugs found via a faithful slot-level fuzz harness (100k trials) that the earlier count-level mock couldn't see. (1) `depositPartial` could only place into an *empty* chest slot — fixed to fill same-item partials first, then empties (was stranding items when topping up a partial in an otherwise-full chest). (2) `pullPartial` had the mirror bug on the inventory side. (3) The chest wasn't re-compacted *between* a visit's pulls and deposits, so a partial pull fragmenting a variant across two slots wasted a slot a later deposit needed. With all three: **realistic buffer (≥~9 free inventory slots) is provably correct — 100k random layouts incl. player-owned items sort exactly, zero stranding.**
+- **Brush sort — open-churn reduction (DONE)**: three cuts to how many times the sort opens chests.
+  (1) `SortPlanner` now tries a **round-based realizer** (one pull pass + one deposit pass per round,
+  coalesced to one open per chest per pass) and only falls back to the alternating realizer when the
+  round-based dry-run stalls at very tight buffer. Fuzzed: EXECUTE opens dropped from ~13.9 to
+  ~4.5/sort at ample buffer, replay still lands every chest on target (BAD=0), and it even resolves
+  cross-chest cycles the alternating realizer false-refused. (2) **ARRANGE folded into EXECUTE**:
+  each chest is sorted on its final move-visit (`Visit.arrange` flag set by `buildVisits`); the
+  residual ARRANGE pass now only opens chests the move script never touched. (3) **Single-player
+  omniscient READ**: `ChestGroupSortService.trySnapshotAllFromServer` reads exact chest contents
+  from the integrated server (`ChestBlock.getContainer` for combined double chests; reuses the
+  `FindScanService.scanSingleplayer` pattern) so READ opens nothing in SP — all-or-nothing with a
+  fallback to open-based READ (MP, unloaded, or unreadable double chest), and EXECUTE's verify is the
+  safety net. Net opens: MP ~5.4n → ~3n, SP ~5.4n → ~2n.
+- **Brush sort — slot-precise rewrite (DONE)**: replaced the count-based greedy ferry with the user's algorithm. `SortPlanner` computes an exact per-chest target, then a **realizer** produces an ordered pull/deposit move script: it fills one chest at a time, alternating evicting a chest's surplus with depositing its deficits (pulling from later chests only as needed), which keeps peak inventory tiny (avg ~2.4, max ~12 slots in fuzzing) so the buffer-exhaustion deadlock can't happen — the plan either sorts completely or reports `needsBuffer` before moving anything. The executor replays the move script (`Visit.moves()`, compacting before each move), then a final ARRANGE pass sorts each chest's slots. Validated three ways: planner fuzz (300k, every returned plan's replay reaches target exactly; refusals only on genuine buffer shortage), combined planner+**slot-level** execution fuzz (100k at realistic buffer ≥9 free slots → 0 failures), and a 5k JUnit fuzz in `SortPlannerTest`. Cost: more chest opens than before (~3.4/chest vs ~2) — acceptable for a bulk tool; optimize later if churn matters. Residual: at very tight buffer (<~9 free slots) rare slot-mechanic divergences occur but the executor's verify+replan recovers, and true gridlock refuses cleanly.
+- **Brush sort planner — count-precise rewrite (done, verify in-game)**: `SortPlanner` is a pure rearrange (never vacuums the player inventory), so used-slot count is monotonic non-increasing and leftovers are structurally impossible. It computes an exact per-chest `variant → item count` target (`assignTargets`), then simulates pulls/deposits bounded by each variant's own allocation — so a variant can't overshoot and starve a co-tenant (the old set-based `buildPlan` bug that stranded items). The plan emits explicit `pulls`/`deposits` per visit; the executor replays them exactly (`pullExact`/`depositExact`) and arranges only on the last visit per chest. Fuzzed 50k random layouts: every solvable case sorts exactly, zero false `needsBuffer`. Only failure mode is a true gridlock (all chests 100% full AND zero inventory buffer) → `needsBuffer` → `latchlabel.sort.no_buffer`, aborts before moving anything. Assignment **consolidates** (fills chests in sort order; trailing chests empty by design — confirmed desired). Verify in-game: normal sort, near-full chests with 1 free slot, and the zero-buffer abort message.
+
+---
+
 ## Suggested milestone order for Codex
 
 1. 001 → 002 → 010 → 011 → 012

@@ -17,7 +17,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
-import org.lwjgl.glfw.GLFW;
+import com.mojang.blaze3d.platform.InputConstants;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -267,7 +267,7 @@ public final class CategoryItemMappingScreen extends Screen {
             return handleDeleteConfirmClick(click);
         }
 
-        if (click.button() != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+        if (click.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             if (super.mouseClicked(click, consumed)) {
                 return true;
             }
@@ -343,18 +343,18 @@ public final class CategoryItemMappingScreen extends Screen {
     @Override
     public boolean keyPressed(net.minecraft.client.input.KeyEvent keyInput) {
         if (deleteConfirmOpen) {
-            if (keyInput.key() == GLFW.GLFW_KEY_ESCAPE) {
+            if (keyInput.key() == InputConstants.KEY_ESCAPE) {
                 deleteConfirmOpen = false;
                 return true;
             }
-            if (keyInput.key() == GLFW.GLFW_KEY_ENTER || keyInput.key() == GLFW.GLFW_KEY_KP_ENTER) {
+            if (keyInput.key() == InputConstants.KEY_RETURN || keyInput.key() == InputConstants.KEY_NUMPADENTER) {
                 deleteCategoryAndClose();
                 return true;
             }
             return true;
         }
 
-        if ((keyInput.key() == GLFW.GLFW_KEY_ENTER || keyInput.key() == GLFW.GLFW_KEY_KP_ENTER)
+        if ((keyInput.key() == InputConstants.KEY_RETURN || keyInput.key() == InputConstants.KEY_NUMPADENTER)
                 && nameField != null
                 && nameField.isFocused()) {
             commitCategoryEdits();
@@ -363,7 +363,7 @@ public final class CategoryItemMappingScreen extends Screen {
         if (searchField != null && searchField.keyPressed(keyInput)) {
             return true;
         }
-        if (keyInput.key() == GLFW.GLFW_KEY_ESCAPE) {
+        if (keyInput.key() == InputConstants.KEY_ESCAPE) {
             onClose();
             return true;
         }
@@ -611,7 +611,7 @@ public final class CategoryItemMappingScreen extends Screen {
     }
 
     private boolean handleDeleteConfirmClick(MouseButtonEvent click) {
-        if (click.button() != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+        if (click.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return true;
         }
 

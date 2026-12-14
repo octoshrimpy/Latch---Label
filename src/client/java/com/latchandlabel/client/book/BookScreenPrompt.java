@@ -7,7 +7,6 @@ import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.Items;
-import org.lwjgl.glfw.GLFW;
 
 /**
  * When a vanilla book screen opens for a book that already holds Latch &amp; Label data, shows a
@@ -53,7 +52,7 @@ public final class BookScreenPrompt {
 
     private static boolean isAltDown(Window window) {
         return window != null && (
-                InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_ALT)
-                        || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_ALT));
+                McCompat.isKeyDown(InputConstants.KEY_LALT)
+                        || McCompat.isKeyDown(InputConstants.KEY_RALT));
     }
 }
